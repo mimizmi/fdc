@@ -1,87 +1,150 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  LayoutGrid,
-  Filter,
-  Users,
+  Compass,
+  Calculator,
+  MessageSquare,
+  Clock,
   Blocks,
-  Settings,
-  Sun,
-  Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Plus,
+  X,
+  PanelRight,
   Activity,
-  DownloadCloud,
+  LayoutDashboard,
 } from 'lucide-react';
 import type {
   DbCoverageStats,
+  DeepSeekAccountState,
+  FdcPluginManifest,
   SyncProgressEvent,
   ThsAccountView,
   ThsPoolSummary,
   UpdaterState,
+  WorkspaceFolder,
+  WorkspaceSessionSummary,
 } from '../shared/types';
+import { FishLogo } from './components/DshBrandLogo';
+import { DshLeftSidebar } from './components/DshLeftSidebar';
+import { DshSettingsModal, type SettingsSectionId } from './components/DshSettingsModal';
 import { StockDetailDrawer } from './components/StockDetailDrawer';
-import { AccountPoolView } from './views/AccountPoolView';
+import { AutomationTasksView } from './views/AutomationTasksView';
 import { DualScreenerView } from './views/DualScreenerView';
 import { MarketExplorerView } from './views/MarketExplorerView';
+import { PluginBoardView } from './views/PluginBoardView';
 import { PluginsSkillsView } from './views/PluginsSkillsView';
-import { SettingsUpdaterView } from './views/SettingsUpdaterView';
+import { WorkspaceSessionView } from './views/WorkspaceSessionView';
 
-type NavTab = 'explorer' | 'screener' | 'accounts' | 'harness' | 'settings';
+export type CenterTabKind =
+  | 'explorer'
+  | 'screener'
+  | 'session'
+  | 'plugins'
+  | 'automation'
+  | 'plugin-board';
+
+export interface CenterTabItem {
+  id: string;
+  kind: CenterTabKind;
+  title: string;
+  sessionId?: string;
+  workspaceId?: string;
+  pluginId?: string;
+  initialFormula?: string | null;
+  initialPrompt?: string | null;
+  filterCodes?: string[] | null;
+  filterLabel?: string | null;
+}
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<NavTab>('explorer');
-  const [screenerInitialMode, setScreenerInitialMode] = useState<'math' | 'ai'>('math');
-  const [isDark, setIsDark] = useState<boolean>(true);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
-
+  // Layout & Theme
+  const [isDark, setIsDark] = useState(true);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightSidebarOpen, setRightSidebarOpen] = useState(true);
   const [selectedStock, setSelectedStock] = useState<string | null>('600519.SH');
+
+  // Floating Settings Modal
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('account');
+
+  // Browser-style Center Tabs
+  const [tabs, setTabs] = useState<CenterTabItem[]>([
+    { id: 'tab-explorer-1', kind: 'explorer', title: '市场观察与研究' },
+    { id: 'tab-screener-1', kind: 'screener', title: '选股工作台' },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>('tab-explorer-1');
+  const [showNewTabMenu, setShowNewTabMenu] = useState(false);
+
+  // Host Data Snapshots
+  const [workspaces, setWorkspaces] = useState<WorkspaceFolder[]>([]);
+  const [sessions, setSessions] = useState<WorkspaceSessionSummary[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const [customBoardPlugins, setCustomBoardPlugins] = useState<FdcPluginManifest[]>([]);
+  const [deepseekAccount, setDeepSeekAccount] = useState<DeepSeekAccountState | null>(null);
   const [dbStats, setDbStats] = useState<DbCoverageStats | null>(null);
-  const [accounts, setAccounts] = useState<ThsAccountView[]>([]);
-  const [poolSummary, setPoolSummary] = useState<ThsPoolSummary | null>(null);
+  const [thsAccounts, setThsAccounts] = useState<ThsAccountView[]>([]);
+  const [thsSummary, setThsSummary] = useState<ThsPoolSummary | null>(null);
   const [activeSyncJob, setActiveSyncJob] = useState<SyncProgressEvent | null>(null);
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
   const [refreshCounter, setRefreshCounter] = useState(0);
 
-  const [pendingAiPrompt, setPendingAiPrompt] = useState<{
-    prompt: string;
-    stockCode: string | null;
-  } | null>(null);
+  const refreshWorkspaces = useCallback(async () => {
+    const snap = await window.fdc.listWorkspaces();
+    setWorkspaces(snap.workspaces);
+    setSessions(snap.sessions);
+    setActiveWorkspaceId((prev) => {
+      if (prev && snap.workspaces.some((w) => w.id === prev)) return prev;
+      return snap.workspaces[0]?.id ?? null;
+    });
+  }, []);
+
+  const refreshCustomPlugins = useCallback(async () => {
+    const pRes = await window.fdc.listPlugins();
+    setCustomBoardPlugins(pRes.plugins.filter((p) => p.enabled && Boolean(p.board)));
+  }, []);
+
+  const refreshThsAccounts = useCallback(async () => {
+    const accRes = await window.fdc.listAccounts();
+    setThsAccounts(accRes.accounts);
+    setThsSummary(accRes.summary);
+  }, []);
 
   const refreshGlobalStats = useCallback(async () => {
-    const [st, accRes, upSt] = await Promise.all([
-      window.fdc.getDbStats(),
+    void window.fdc.getDbStats().then(setDbStats);
+    const [accRes, upSt, dsAcc] = await Promise.all([
       window.fdc.listAccounts(),
       window.fdc.getUpdaterState(),
+      window.fdc.getDeepSeekAccountState(),
     ]);
-    setDbStats(st);
-    setAccounts(accRes.accounts);
-    setPoolSummary(accRes.summary);
+    setThsAccounts(accRes.accounts);
+    setThsSummary(accRes.summary);
     setUpdaterState(upSt);
+    setDeepSeekAccount(dsAcc);
     setRefreshCounter((c) => c + 1);
   }, []);
 
-  const refreshAccounts = useCallback(async () => {
-    const accRes = await window.fdc.listAccounts();
-    setAccounts(accRes.accounts);
-    setPoolSummary(accRes.summary);
-  }, []);
-
   useEffect(() => {
-    refreshGlobalStats();
+    void refreshGlobalStats();
+    void refreshWorkspaces();
+    void refreshCustomPlugins();
+
     const unsubSync = window.fdc.onSyncProgress((evt) => {
       setActiveSyncJob(evt);
       if (evt.status === 'completed') {
-        refreshGlobalStats();
+        void refreshGlobalStats();
       }
     });
-    const unsubUpdater = window.fdc.onUpdaterState((st) => {
-      setUpdaterState(st);
+    const unsubUpdater = window.fdc.onUpdaterState(setUpdaterState);
+    const unsubDsAccount = window.fdc.onDeepSeekAccountState(setDeepSeekAccount);
+    const unsubExt = window.fdc.onExtensionsChanged(() => {
+      void refreshCustomPlugins();
     });
+
     return () => {
       unsubSync();
       unsubUpdater();
+      unsubDsAccount();
+      unsubExt();
     };
-  }, [refreshGlobalStats]);
+  }, [refreshGlobalStats, refreshWorkspaces, refreshCustomPlugins]);
 
   useEffect(() => {
     if (isDark) {
@@ -92,219 +155,633 @@ export const App: React.FC = () => {
     window.fdc.setTheme(isDark).catch(() => undefined);
   }, [isDark]);
 
-  const handleAskAiWithSkill = (thscode: string, skillCmd: string, stockName: string) => {
+  // Keep open session tab titles synced with persisted session summaries
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.kind !== 'session' || !tab.sessionId) return tab;
+        const found = sessions.find((s) => s.id === tab.sessionId);
+        return found && found.title !== tab.title ? { ...tab, title: found.title } : tab;
+      }),
+    );
+  }, [sessions]);
+
+  const openSettings = (sec: SettingsSectionId = 'account') => {
+    setSettingsSection(sec);
+    setSettingsOpen(true);
+  };
+
+  const handleSelectStock = (thscode: string) => {
     setSelectedStock(thscode);
-    setScreenerInitialMode('ai');
-    setActiveTab('screener');
-    setPendingAiPrompt({
-      prompt: `${skillCmd} 请对 ${stockName} (${thscode}) 进行深度分析与数据核验`,
-      stockCode: thscode,
+    setRightSidebarOpen(true);
+  };
+
+  // ==================== Browser-Style Multi-Tab Operations ====================
+
+  const addNewTab = (
+    kind: 'explorer' | 'screener',
+    initialFormula?: string | null,
+    filterCodes?: string[] | null,
+    filterLabel?: string | null,
+  ) => {
+    const count = tabs.filter((t) => t.kind === kind).length + 1;
+    const baseTitle = kind === 'explorer' ? '市场观察与研究' : '选股工作台';
+    const id = `tab-${kind}-${Date.now()}`;
+    const customTitle =
+      kind === 'explorer' && filterCodes && filterCodes.length > 0
+        ? `观察 · ${(filterLabel || 'AI选股池').slice(0, 14)}`
+        : count > 1
+          ? `${baseTitle} #${count}`
+          : baseTitle;
+    const newTab: CenterTabItem = {
+      id,
+      kind,
+      title: customTitle,
+      initialFormula: initialFormula ?? null,
+      filterCodes: filterCodes ?? null,
+      filterLabel: filterLabel ?? null,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(id);
+    setShowNewTabMenu(false);
+  };
+
+  const handleOpenExplorerWithCodes = (codes: string[], label: string) => {
+    if (!codes.length) return;
+    addNewTab('explorer', null, codes, label);
+    if (codes[0]) handleSelectStock(codes[0]);
+  };
+
+  const handleOpenPluginBoardTab = (pluginId: string, title?: string) => {
+    const existing = tabs.find((t) => t.kind === 'plugin-board' && t.pluginId === pluginId);
+    if (existing) {
+      setActiveTabId(existing.id);
+      setShowNewTabMenu(false);
+      return;
+    }
+    const id = `tab-board-${pluginId}-${Date.now()}`;
+    setTabs((prev) => [
+      ...prev,
+      {
+        id,
+        kind: 'plugin-board',
+        title: title || '插件看板',
+        pluginId,
+      },
+    ]);
+    setActiveTabId(id);
+    setShowNewTabMenu(false);
+  };
+
+  const openOrFocusSingletonTab = (kind: 'plugins' | 'automation') => {
+    const existing = tabs.find((t) => t.kind === kind);
+    if (existing) {
+      setActiveTabId(existing.id);
+      setShowNewTabMenu(false);
+      return;
+    }
+    const id = `tab-${kind}-${Date.now()}`;
+    const title = kind === 'plugins' ? '插件与 Skills' : '自动化任务';
+    setTabs((prev) => [...prev, { id, kind, title }]);
+    setActiveTabId(id);
+    setShowNewTabMenu(false);
+  };
+
+  const handleOpenSpecialTab = (kind: 'explorer' | 'screener' | 'plugins' | 'automation') => {
+    if (kind === 'plugins' || kind === 'automation') {
+      openOrFocusSingletonTab(kind);
+    } else {
+      addNewTab(kind);
+    }
+  };
+
+  const handleCreateAndOpenSession = async (
+    workspaceId?: string,
+    initialPrompt?: string | null,
+  ) => {
+    const targetWsId = workspaceId || activeWorkspaceId || workspaces[0]?.id;
+    const res = await window.fdc.createWorkspaceSession({
+      workspaceId: targetWsId,
+      focusStock: selectedStock,
+    });
+    setWorkspaces(res.workspaces);
+    setSessions(res.sessions);
+    if (targetWsId) setActiveWorkspaceId(targetWsId);
+
+    const tabId = `tab-sess-${res.session.id}`;
+    const newTab: CenterTabItem = {
+      id: tabId,
+      kind: 'session',
+      title: res.session.title,
+      sessionId: res.session.id,
+      workspaceId: res.session.workspaceId,
+      initialPrompt: initialPrompt ?? null,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(tabId);
+    setShowNewTabMenu(false);
+  };
+
+  const handleOpenExistingSessionTab = (sessionId: string) => {
+    const existingTab = tabs.find((t) => t.kind === 'session' && t.sessionId === sessionId);
+    if (existingTab) {
+      setActiveTabId(existingTab.id);
+      if (existingTab.workspaceId) setActiveWorkspaceId(existingTab.workspaceId);
+      return;
+    }
+    const summary = sessions.find((s) => s.id === sessionId);
+    const tabId = `tab-sess-${sessionId}`;
+    setTabs((prev) => [
+      ...prev,
+      {
+        id: tabId,
+        kind: 'session',
+        title: summary?.title || '投研会话',
+        sessionId,
+        workspaceId: summary?.workspaceId,
+      },
+    ]);
+    setActiveTabId(tabId);
+    if (summary?.workspaceId) setActiveWorkspaceId(summary.workspaceId);
+  };
+
+  const closeTab = (e: React.MouseEvent, tabId: string) => {
+    e.stopPropagation();
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (activeTabId === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)];
+        setActiveTabId(fallback?.id ?? '');
+      }
+      return next;
     });
   };
 
-  const handleLaunchSkillFromHub = (slashCommand: string) => {
-    setScreenerInitialMode('ai');
-    setActiveTab('screener');
-    setPendingAiPrompt({
-      prompt: `${slashCommand} `,
-      stockCode: null,
+  // ==================== Workspace CRUD Callbacks ====================
+
+  const handleCreateWorkspace = async (name: string) => {
+    const res = await window.fdc.createWorkspace({ name });
+    setWorkspaces(res.workspaces);
+    setSessions(res.sessions);
+    setActiveWorkspaceId(res.created.id);
+  };
+
+  const handlePickLocalWorkspace = async () => {
+    const res = await window.fdc.pickWorkspaceDirectory();
+    if (res.picked && res.workspaces && res.sessions && res.created) {
+      setWorkspaces(res.workspaces);
+      setSessions(res.sessions);
+      setActiveWorkspaceId(res.created.id);
+    }
+  };
+
+  const handleToggleWorkspaceExpand = async (ws: WorkspaceFolder) => {
+    setActiveWorkspaceId(ws.id);
+    const res = await window.fdc.updateWorkspace(ws.id, { expanded: !ws.expanded });
+    setWorkspaces(res.workspaces);
+  };
+
+  const handleRenameWorkspace = async (id: string, name: string) => {
+    const res = await window.fdc.updateWorkspace(id, { name });
+    setWorkspaces(res.workspaces);
+  };
+
+  const handleDeleteWorkspace = async (id: string) => {
+    const res = await window.fdc.deleteWorkspace(id);
+    setWorkspaces(res.workspaces);
+    setSessions(res.sessions);
+    setTabs((prev) => prev.filter((t) => t.workspaceId !== id));
+  };
+
+  const handleRenameSession = async (id: string, title: string) => {
+    const res = await window.fdc.updateWorkspaceSessionMeta(id, { title });
+    setSessions(res.sessions);
+  };
+
+  const handleTogglePinSession = async (id: string, pinned: boolean) => {
+    const res = await window.fdc.updateWorkspaceSessionMeta(id, { pinned });
+    setSessions(res.sessions);
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    const res = await window.fdc.deleteWorkspaceSession(id);
+    setSessions(res.sessions);
+    setTabs((prev) => {
+      const next = prev.filter((t) => t.sessionId !== id);
+      if (!next.some((t) => t.id === activeTabId)) {
+        setActiveTabId(next[0]?.id ?? '');
+      }
+      return next;
     });
   };
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badge?: string }> = [
-    { id: 'explorer', label: '市场观察与研究', icon: <LayoutGrid size={16} /> },
-    { id: 'screener', label: '双模选股工作台', icon: <Filter size={16} />, badge: 'Math+AI' },
-    {
-      id: 'accounts',
-      label: '同花顺并发账号池',
-      icon: <Users size={16} />,
-      badge: poolSummary ? `${poolSummary.healthyAccounts}/${poolSummary.totalAccounts}` : undefined,
-    },
-    { id: 'harness', label: '插件与 Skills 中心', icon: <Blocks size={16} /> },
-    { id: 'settings', label: '设置与版本更新', icon: <Settings size={16} /> },
-  ];
+  const handleAskAiWithSkillFromDrawer = (
+    thscode: string,
+    skillCmd: string,
+    stockName: string,
+  ) => {
+    setSelectedStock(thscode);
+    void handleCreateAndOpenSession(
+      activeWorkspaceId || undefined,
+      `${skillCmd} 请对 ${stockName} (${thscode}) 进行深度分析与数据核验`,
+    );
+  };
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
+  const activeSessionId = activeTab?.kind === 'session' ? activeTab.sessionId ?? null : null;
+
+  const tabIcon = (kind: CenterTabKind) => {
+    switch (kind) {
+      case 'explorer':
+        return <Compass size={13} className="text-[var(--dsw-brand)] shrink-0" />;
+      case 'screener':
+        return <Calculator size={13} className="text-emerald-400 shrink-0" />;
+      case 'session':
+        return <MessageSquare size={13} className="text-sky-400 shrink-0" />;
+      case 'plugins':
+        return <Blocks size={13} className="text-purple-400 shrink-0" />;
+      case 'plugin-board':
+        return <LayoutDashboard size={13} className="text-purple-400 shrink-0" />;
+      case 'automation':
+        return <Clock size={13} className="text-amber-400 shrink-0" />;
+    }
+  };
 
   return (
     <div className="w-full h-full flex overflow-hidden bg-[var(--dsw-bg-base)] text-[var(--dsw-label-primary)]">
-      {/* Left DeepSeek Harness Styled Sidebar Rail */}
-      <nav
-        className={`${
-          sidebarCollapsed ? 'w-16' : 'w-56'
-        } shrink-0 h-full bg-[var(--dsw-bg-sidebar)] border-r border-[var(--dsw-border)] flex flex-col justify-between transition-all duration-200 select-none`}
-      >
-        <div>
-          {/* Brand Header (Window Drag Area) */}
-          <div className="h-10 px-3.5 flex items-center justify-between border-b border-[var(--dsw-border)] app-drag">
-            {!sidebarCollapsed && (
-              <div className="flex items-center gap-2">
-                <div className="w-6 h-6 rounded-lg bg-[var(--dsw-brand)] text-white font-bold text-xs flex items-center justify-center shadow-xs">
-                  F
-                </div>
-                <span className="font-semibold text-xs tracking-tight">FDC · 扶摇决策台</span>
-              </div>
-            )}
-            <button
-              onClick={() => setSidebarCollapsed((c) => !c)}
-              className="p-1.5 rounded-md hover:bg-[var(--dsw-bg-hover)] text-[var(--dsw-label-secondary)] cursor-pointer app-no-drag mx-auto"
-              title={sidebarCollapsed ? '展开导航栏' : '折叠导航栏'}
-            >
-              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-            </button>
-          </div>
+      {/* ==================== 1. DSH THREE-SECTION LEFT SIDEBAR ==================== */}
+      <DshLeftSidebar
+        collapsed={leftCollapsed}
+        onToggleCollapse={() => setLeftCollapsed((c) => !c)}
+        workspaces={workspaces}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        activeWorkspaceId={activeWorkspaceId}
+        deepseekAccount={deepseekAccount}
+        updaterState={updaterState}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
+        onNewSession={(wsId) => void handleCreateAndOpenSession(wsId)}
+        onOpenSessionTab={handleOpenExistingSessionTab}
+        onOpenSpecialTab={handleOpenSpecialTab}
+        customBoardPlugins={customBoardPlugins}
+        onOpenPluginBoardTab={handleOpenPluginBoardTab}
+        onOpenSettings={openSettings}
+        onCreateWorkspace={handleCreateWorkspace}
+        onPickLocalWorkspace={handlePickLocalWorkspace}
+        onToggleWorkspaceExpand={handleToggleWorkspaceExpand}
+        onRenameWorkspace={handleRenameWorkspace}
+        onDeleteWorkspace={handleDeleteWorkspace}
+        onRenameSession={handleRenameSession}
+        onTogglePinSession={handleTogglePinSession}
+        onDeleteSession={handleDeleteSession}
+        onSeedDemoData={async () => {
+          await window.fdc.seedDemoData();
+          await refreshGlobalStats();
+        }}
+      />
 
-          {/* Primary Navigation Items */}
-          <div className="p-2.5 space-y-1">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
+      {/* ==================== 2. CENTER BROWSER-TAB WORKSPACE + RIGHT TOGGLEABLE SIDEBAR ==================== */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* DSH DockKit Browser-Style Top Tab Bar */}
+        <header className="h-[38px] pl-2 pr-[142px] border-b border-[var(--dsw-border)] bg-[var(--dsw-bg-sidebar)]/55 flex items-center justify-between gap-2 shrink-0 app-drag select-none">
+          <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar py-1 app-no-drag">
+            {tabs.map((tab) => {
+              const isActive = activeTab?.id === tab.id;
               return (
-                <button
-                  key={item.id}
-                  onClick={() => setActiveTab(item.id)}
-                  title={sidebarCollapsed ? item.label : undefined}
-                  className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium cursor-pointer transition ${
-                    active
-                      ? 'bg-[var(--dsw-bg-active)] text-[var(--dsw-brand-text)] font-semibold'
-                      : 'text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] hover:text-[var(--dsw-label-primary)]'
+                <div
+                  key={tab.id}
+                  onClick={() => {
+                    setActiveTabId(tab.id);
+                    if (tab.workspaceId) setActiveWorkspaceId(tab.workspaceId);
+                  }}
+                  className={`group flex items-center gap-1.5 h-[28px] pl-2.5 pr-1.5 rounded-lg text-xs cursor-pointer transition max-w-[205px] shrink-0 border ${
+                    isActive
+                      ? 'bg-[var(--dsw-bg-layer-3)] border-[var(--dsw-border-strong)] text-[var(--dsw-label-primary)] font-medium shadow-xs'
+                      : 'border-transparent text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] hover:text-[var(--dsw-label-primary)]'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className={active ? 'text-[var(--dsw-brand)]' : ''}>{item.icon}</span>
-                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
-                  </div>
-                  {!sidebarCollapsed && item.badge && (
-                    <span className="text-[10.5px] px-1.5 py-0.2 rounded-full bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)] tabular-nums">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
+                  {tabIcon(tab.kind)}
+                  <span className="truncate">{tab.title}</span>
+                  <button
+                    onClick={(e) => closeTab(e, tab.id)}
+                    className={`p-0.5 rounded hover:bg-[var(--dsw-bg-hover)] cursor-pointer ${
+                      isActive ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover:opacity-80'
+                    }`}
+                    title="关闭标签页"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
               );
             })}
-          </div>
-        </div>
 
-        {/* Bottom Status & Theme Controls */}
-        <div className="p-2.5 border-t border-[var(--dsw-border)] space-y-1.5">
-          {updaterState?.status === 'available' && !sidebarCollapsed && (
-            <button
-              onClick={() => setActiveTab('settings')}
-              className="w-full px-3 py-2 rounded-xl bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)] text-xs font-medium flex items-center gap-2 cursor-pointer"
-            >
-              <DownloadCloud size={14} />
-              <span>发现新版本 v{updaterState.latestVersion}</span>
-            </button>
-          )}
-
-          <div className="flex items-center justify-between px-2 py-1 text-[11.5px] text-[var(--dsw-label-tertiary)]">
-            {!sidebarCollapsed && (
-              <span className="font-mono">v{updaterState?.currentVersion || '0.1.0'}</span>
-            )}
-            <button
-              onClick={() => setIsDark((d) => !d)}
-              className="p-1.5 rounded-lg hover:bg-[var(--dsw-bg-hover)] text-[var(--dsw-label-secondary)] cursor-pointer mx-auto"
-              title={isDark ? '切换至明亮主题' : '切换至暗色主题'}
-            >
-              {isDark ? <Sun size={15} /> : <Moon size={15} />}
-            </button>
-          </div>
-        </div>
-      </nav>
-
-      {/* Main Content Workspace + Right Deep-Dive Stock Inspector */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        {/* Top Window Drag Titlebar (reserves 140px right padding for Windows min/max/close overlay) */}
-        <header className="h-10 pl-5 pr-36 border-b border-[var(--dsw-border)] bg-[var(--dsw-bg-sidebar)]/60 flex items-center justify-between shrink-0 app-drag">
-          <div className="flex items-center gap-3 text-xs text-[var(--dsw-label-secondary)]">
-            <span className="font-semibold text-[var(--dsw-label-primary)]">
-              {navItems.find((n) => n.id === activeTab)?.label}
-            </span>
-            {activeSyncJob?.status === 'running' && (
-              <span
-                onClick={() => setActiveTab('accounts')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)] cursor-pointer app-no-drag"
-              >
-                <Activity size={12} className="animate-pulse" />
-                <span>
-                  {activeSyncJob.title} ({activeSyncJob.percent}%)
-                </span>
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3 text-[11.5px] text-[var(--dsw-label-tertiary)] app-no-drag">
-            {selectedStock && (
+            <div className="relative shrink-0">
               <button
-                onClick={() => setSelectedStock(selectedStock)}
-                className="hover:text-[var(--dsw-label-primary)] cursor-pointer"
+                onClick={() => setShowNewTabMenu((v) => !v)}
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] hover:text-[var(--dsw-label-primary)] cursor-pointer"
+                title="新建标签页（市场观察 / 选股工作台 / 工作区会话 / 插件看板）"
               >
-                当前焦点: <span className="font-mono">{selectedStock}</span>
+                <Plus size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 app-no-drag">
+            {activeSyncJob?.status === 'running' && (
+              <button
+                onClick={() => openSettings('ths-pool')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)] text-[11.5px] cursor-pointer"
+              >
+                <Activity size={11} className="animate-pulse" />
+                <span>同步中 {activeSyncJob.percent}%</span>
               </button>
             )}
+
+            <button
+              onClick={() => {
+                if (!selectedStock) setSelectedStock('600519.SH');
+                setRightSidebarOpen((v) => !v);
+              }}
+              className={`h-7 px-2 rounded-lg flex items-center gap-1.5 text-xs cursor-pointer border transition ${
+                rightSidebarOpen && selectedStock
+                  ? 'bg-[var(--dsw-bg-layer-3)] border-[var(--dsw-border-strong)] text-[var(--dsw-label-primary)]'
+                  : 'border-transparent text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)]'
+              }`}
+              title={rightSidebarOpen ? '收起最右侧个股深研侧边栏' : '展开最右侧个股深研侧边栏'}
+            >
+              <PanelRight size={15} />
+              {selectedStock && <span className="font-mono text-[11px]">{selectedStock}</span>}
+            </button>
           </div>
         </header>
 
-        {/* Workspace Split Area */}
+        {/* New Tab Dropdown Overlay */}
+        {showNewTabMenu && (
+          <div
+            className="fixed inset-0 z-40"
+            onMouseDown={() => setShowNewTabMenu(false)}
+          >
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{ left: leftCollapsed ? 70 : 276, top: 42 }}
+              className="fixed w-64 rounded-xl border border-[var(--dsw-border-strong)] bg-[var(--dsw-bg-elevated)] shadow-2xl p-1.5 text-xs space-y-0.5"
+            >
+              <div className="px-2.5 py-1 text-[11px] text-[var(--dsw-label-tertiary)]">
+                新建工作台标签页
+              </div>
+              <button
+                onClick={() => addNewTab('explorer')}
+                className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Compass size={14} className="text-[var(--dsw-brand)]" />
+                <div>
+                  <div className="font-medium">市场观察与研究</div>
+                  <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+                    全维行情、估值与三表截面浏览
+                  </div>
+                </div>
+              </button>
+
+              <button
+                onClick={() => addNewTab('screener')}
+                className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <Calculator size={14} className="text-emerald-400" />
+                <div>
+                  <div className="font-medium">选股工作台</div>
+                  <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+                    无 AI 数学公式 + AI 实时联动选股
+                  </div>
+                </div>
+              </button>
+
+              <button
+                onClick={() => void handleCreateAndOpenSession()}
+                className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <MessageSquare size={14} className="text-sky-400" />
+                <div>
+                  <div className="font-medium">新建工作区 AI 会话</div>
+                  <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+                    持久化投研对话与自然语言构建扩展
+                  </div>
+                </div>
+              </button>
+
+              {customBoardPlugins.length > 0 && (
+                <>
+                  <div className="my-1 border-t border-[var(--dsw-border)]" />
+                  <div className="px-2.5 py-1 text-[11px] text-[var(--dsw-label-tertiary)]">
+                    AI 构建插件专属看板
+                  </div>
+                  {customBoardPlugins.map((pl) => (
+                    <button
+                      key={pl.id}
+                      onClick={() =>
+                        handleOpenPluginBoardTab(pl.id, pl.board?.title || pl.name)
+                      }
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center gap-2.5 cursor-pointer"
+                    >
+                      <LayoutDashboard size={14} className="text-purple-400 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">
+                          {pl.board?.title || pl.name}
+                        </div>
+                        <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
+                          {pl.description}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Center Active Tab Canvas + Toggleable Right Stock Detail Sidebar */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <main className="flex-1 min-w-0 h-full overflow-hidden">
-            {activeTab === 'explorer' && (
-              <MarketExplorerView
-                selectedStock={selectedStock}
-                onSelectStock={setSelectedStock}
-                dbStats={dbStats}
-                poolSummary={poolSummary}
-                onRefreshGlobalStats={refreshGlobalStats}
-                onNavigateTab={(t) => setActiveTab(t)}
-                refreshTrigger={refreshCounter}
-              />
-            )}
+          <main className="flex-1 min-w-0 h-full overflow-hidden relative">
+            {tabs.map((tab) => {
+              const visible = activeTab?.id === tab.id;
+              return (
+                <div
+                  key={tab.id}
+                  className={visible ? 'w-full h-full overflow-hidden' : 'hidden'}
+                >
+                  {tab.kind === 'explorer' && (
+                    <MarketExplorerView
+                      selectedStock={selectedStock}
+                      onSelectStock={handleSelectStock}
+                      dbStats={dbStats}
+                      poolSummary={thsSummary}
+                      onRefreshGlobalStats={refreshGlobalStats}
+                      onNavigateTab={(target) => {
+                        if (target === 'accounts') openSettings('ths-pool');
+                        else addNewTab('screener');
+                      }}
+                      refreshTrigger={refreshCounter}
+                      initialFilterCodes={tab.filterCodes}
+                      initialFilterLabel={tab.filterLabel}
+                    />
+                  )}
 
-            {activeTab === 'screener' && (
-              <DualScreenerView
-                initialMode={screenerInitialMode}
-                pendingAiPrompt={pendingAiPrompt}
-                onClearPendingAiPrompt={() => setPendingAiPrompt(null)}
-                selectedStock={selectedStock}
-                onSelectStock={setSelectedStock}
-                onNavigateSettings={() => setActiveTab('settings')}
-                onNavigateSkills={() => setActiveTab('harness')}
-                onRefreshGlobalStats={refreshGlobalStats}
-              />
-            )}
+                  {tab.kind === 'screener' && (
+                    <DualScreenerView
+                      tabId={tab.id}
+                      initialMode="math"
+                      initialFormula={tab.initialFormula}
+                      pendingAiPrompt={null}
+                      onClearPendingAiPrompt={() => undefined}
+                      selectedStock={selectedStock}
+                      onSelectStock={handleSelectStock}
+                      onNavigateSettings={() => openSettings('models')}
+                      onNavigateSkills={() => openOrFocusSingletonTab('plugins')}
+                      onOpenExplorerWithCodes={handleOpenExplorerWithCodes}
+                      onOpenPluginBoardTab={handleOpenPluginBoardTab}
+                      onRefreshGlobalStats={refreshGlobalStats}
+                    />
+                  )}
 
-            {activeTab === 'accounts' && (
-              <AccountPoolView
-                accounts={accounts}
-                summary={poolSummary}
-                activeJob={activeSyncJob}
-                onRefreshAccounts={refreshAccounts}
-                onRefreshStats={refreshGlobalStats}
-              />
-            )}
+                  {tab.kind === 'session' && tab.sessionId && (
+                    <WorkspaceSessionView
+                      sessionId={tab.sessionId}
+                      workspace={workspaces.find((w) => w.id === tab.workspaceId)}
+                      selectedStock={selectedStock}
+                      onSelectStock={handleSelectStock}
+                      onOpenMathScreenerWithFormula={(formula) => addNewTab('screener', formula)}
+                      onOpenExplorerWithCodes={handleOpenExplorerWithCodes}
+                      onOpenPluginBoardTab={handleOpenPluginBoardTab}
+                      onOpenPluginsHub={() => openOrFocusSingletonTab('plugins')}
+                      onOpenSettings={openSettings}
+                      onSessionUpdated={refreshWorkspaces}
+                      onRefreshGlobalStats={refreshGlobalStats}
+                      initialPrompt={tab.initialPrompt}
+                      onConsumeInitialPrompt={() => {
+                        setTabs((prev) =>
+                          prev.map((t) =>
+                            t.id === tab.id ? { ...t, initialPrompt: null } : t,
+                          ),
+                        );
+                      }}
+                    />
+                  )}
 
-            {activeTab === 'harness' && (
-              <PluginsSkillsView onLaunchSkillInAi={handleLaunchSkillFromHub} />
-            )}
+                  {tab.kind === 'plugins' && (
+                    <PluginsSkillsView
+                      onLaunchSkillInAi={(slashCmd) =>
+                        void handleCreateAndOpenSession(
+                          activeWorkspaceId || undefined,
+                          `${slashCmd} `,
+                        )
+                      }
+                      onBuildWithAiCreator={(creatorSpec) =>
+                        void handleCreateAndOpenSession(
+                          activeWorkspaceId || undefined,
+                          creatorSpec,
+                        )
+                      }
+                      onOpenPluginBoardTab={handleOpenPluginBoardTab}
+                    />
+                  )}
 
-            {activeTab === 'settings' && (
-              <SettingsUpdaterView
-                updaterState={updaterState}
-                dbStats={dbStats}
-                onUpdaterStateChanged={setUpdaterState}
-              />
+                  {tab.kind === 'plugin-board' && tab.pluginId && (
+                    <PluginBoardView
+                      pluginId={tab.pluginId}
+                      selectedStock={selectedStock}
+                      onSelectStock={handleSelectStock}
+                      onRefreshGlobalStats={refreshGlobalStats}
+                      onAskAiUpgradePlugin={(pl) =>
+                        void handleCreateAndOpenSession(
+                          activeWorkspaceId || undefined,
+                          `/creator 请帮我优化升级已安装插件 ${pl.id}（${pl.name}）：`,
+                        )
+                      }
+                    />
+                  )}
+
+                  {tab.kind === 'automation' && (
+                    <AutomationTasksView
+                      workspaces={workspaces}
+                      onRefreshWorkspaces={refreshWorkspaces}
+                    />
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Empty State Launcher when all browser tabs are closed */}
+            {tabs.length === 0 && (
+              <div className="w-full h-full flex flex-col items-center justify-center p-8 select-none">
+                <FishLogo size={48} className="text-[var(--dsw-label-tertiary)] opacity-50 mb-4" />
+                <h2 className="text-base font-semibold text-[var(--dsw-label-primary)]">
+                  打开新工作台标签页
+                </h2>
+                <p className="text-xs text-[var(--dsw-label-secondary)] mt-1 mb-6">
+                  支持多标签并行观察市场、对比不同量化数学模型与挂载工作区 AI 投研会话
+                </p>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => addNewTab('explorer')}
+                    className="dsh-btn dsh-btn-primary !h-9 !px-4"
+                  >
+                    <Compass size={14} />
+                    <span>打开市场观察与研究</span>
+                  </button>
+                  <button
+                    onClick={() => addNewTab('screener')}
+                    className="dsh-btn !h-9 !px-4"
+                  >
+                    <Calculator size={14} />
+                    <span>打开选股工作台</span>
+                  </button>
+                  <button
+                    onClick={() => void handleCreateAndOpenSession()}
+                    className="dsh-btn !h-9 !px-4"
+                  >
+                    <MessageSquare size={14} />
+                    <span>新建工作区 AI 会话</span>
+                  </button>
+                </div>
+              </div>
             )}
           </main>
 
-          {/* Right-Hand Persistent Stock Deep-Dive Drawer on Research & Screener Views */}
-          {(activeTab === 'explorer' || activeTab === 'screener') && selectedStock && (
+          {/* ==================== 3. TOGGLEABLE RIGHT STOCK DETAIL SIDEBAR ==================== */}
+          {rightSidebarOpen && selectedStock && (
             <StockDetailDrawer
               thscode={selectedStock}
               isDark={isDark}
-              onClose={() => setSelectedStock(null)}
+              onClose={() => setRightSidebarOpen(false)}
               onWatchlistChanged={refreshGlobalStats}
-              onAskAiWithSkill={handleAskAiWithSkill}
+              onAskAiWithSkill={handleAskAiWithSkillFromDrawer}
             />
           )}
         </div>
       </div>
+
+      {/* ==================== 4. FLOATING DSH SETTINGS MODAL ==================== */}
+      <DshSettingsModal
+        open={settingsOpen}
+        initialSection={settingsSection}
+        onClose={() => setSettingsOpen(false)}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
+        deepseekAccount={deepseekAccount}
+        onDeepSeekAccountChange={setDeepSeekAccount}
+        thsAccounts={thsAccounts}
+        thsSummary={thsSummary}
+        activeSyncJob={activeSyncJob}
+        onRefreshThsAccounts={refreshThsAccounts}
+        dbStats={dbStats}
+        onRefreshGlobalStats={refreshGlobalStats}
+        updaterState={updaterState}
+        onUpdaterStateChanged={setUpdaterState}
+        onOpenFullPluginsTab={() => openOrFocusSingletonTab('plugins')}
+      />
     </div>
   );
 };

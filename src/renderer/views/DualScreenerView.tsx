@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Calculator,
   Sparkles,
@@ -14,39 +14,51 @@ import {
   Send,
   Square,
   Star,
-  Wrench,
   Wand2,
   Settings,
+  Compass,
+  CheckCircle2,
+  RotateCcw,
 } from 'lucide-react';
 import { BUILTIN_MATH_MODELS, FACTOR_CATALOG, FACTOR_GROUPS } from '../../shared/factors';
 import type {
   AiChatMessage,
+  AiCreatedExtensionArtifact,
+  AiExecutedScreeningPayload,
   AiScreeningDeliverable,
   AiToolCallTrace,
   ComparisonOperator,
-  DeepSeekSettings,
   FdcSkillSummary,
+  LlmRegistrySnapshot,
   MathScreenerRequest,
   MathScreenerResponse,
   SavedMathModel,
+  StockFactorRow,
   VisualCondition,
 } from '../../shared/types';
 import {
   buildScreenerCsv,
-  fmtCnyAmount,
   fmtNum,
   fmtSignedPct,
   priceColorClass,
 } from '../utils/format';
+import {
+  CreatedExtensionCard,
+  ExpandableToolTraceList,
+} from './WorkspaceSessionView';
 
 interface Props {
+  tabId: string;
   initialMode?: 'math' | 'ai';
+  initialFormula?: string | null;
   pendingAiPrompt: { prompt: string; stockCode: string | null } | null;
   onClearPendingAiPrompt: () => void;
   selectedStock: string | null;
   onSelectStock: (thscode: string) => void;
   onNavigateSettings: () => void;
   onNavigateSkills: () => void;
+  onOpenExplorerWithCodes: (codes: string[], label: string) => void;
+  onOpenPluginBoardTab: (pluginId: string, title?: string) => void;
   onRefreshGlobalStats: () => Promise<void>;
 }
 
@@ -62,19 +74,45 @@ WHERE pe_ttm > 0 AND pe_ttm < 30 AND roe >= 15
 ORDER BY roe DESC
 LIMIT 50`;
 
+function computeRowsSummary(rows: StockFactorRow[]): MathScreenerResponse['summary'] {
+  const valid = (arr: Array<number | null | undefined>, posOnly = false) =>
+    arr.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v) && (!posOnly || v > 0));
+  const avg = (nums: number[]) =>
+    nums.length ? Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(2)) : null;
+  const med = (nums: number[]) => {
+    if (!nums.length) return null;
+    const s = [...nums].sort((a, b) => a - b);
+    const m = Math.floor(s.length / 2);
+    return Number((s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2).toFixed(2));
+  };
+  return {
+    avgChangePct: avg(valid(rows.map((r) => r.price_change_ratio_pct))),
+    medianPe: med(valid(rows.map((r) => r.pe_ttm), true)),
+    medianRoe: med(valid(rows.map((r) => r.roe))),
+    avgRet20d: avg(valid(rows.map((r) => r.ret_20d))),
+  };
+}
+
 export const DualScreenerView: React.FC<Props> = ({
+  tabId,
   initialMode = 'math',
+  initialFormula = null,
   pendingAiPrompt,
   onClearPendingAiPrompt,
   selectedStock,
   onSelectStock,
   onNavigateSettings,
   onNavigateSkills,
+  onOpenExplorerWithCodes,
+  onOpenPluginBoardTab,
   onRefreshGlobalStats,
 }) => {
+  const copilotSessionId = `screener-copilot-${tabId}`;
+  const storageKey = `fdc_screener_chat_${tabId}`;
+
   const [screenerMode, setScreenerMode] = useState<'math' | 'ai'>(initialMode);
 
-  // ==================== Mode 1: Non-AI Math Screener State ====================
+  // ==================== Shared Live Results & Math Model State ====================
   const [models, setModels] = useState<SavedMathModel[]>(BUILTIN_MATH_MODELS);
   const [activeModelId, setActiveModelId] = useState<string>(BUILTIN_MATH_MODELS[0].id);
   const [req, setReq] = useState<MathScreenerRequest>({
@@ -82,15 +120,25 @@ export const DualScreenerView: React.FC<Props> = ({
     customSql: DEFAULT_SQL_EXAMPLE,
   });
   const [mathRes, setMathRes] = useState<MathScreenerResponse | null>(null);
+  const [resultSource, setResultSource] = useState<'math' | 'ai'>('math');
+  const [aiSourceLabel, setAiSourceLabel] = useState<string>('');
   const [runningMath, setRunningMath] = useState(false);
   const [showCompiledSql, setShowCompiledSql] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [showSaveBox, setShowSaveBox] = useState(false);
 
-  // ==================== Mode 2: DSH AI Plugins & Skills State ====================
+  // ==================== Mode 2: Scoped & Persisted AI Copilot State ====================
   const [skills, setSkills] = useState<FdcSkillSummary[]>([]);
-  const [aiSettings, setAiSettings] = useState<DeepSeekSettings | null>(null);
-  const [messages, setMessages] = useState<AiChatMessage[]>([]);
+  const [llmSnap, setLlmSnap] = useState<LlmRegistrySnapshot | null>(null);
+  const [creatorMode, setCreatorMode] = useState(false);
+  const [messages, setMessages] = useState<AiChatMessage[]>(() => {
+    try {
+      const cached = localStorage.getItem(storageKey);
+      return cached ? (JSON.parse(cached) as AiChatMessage[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [inputText, setInputText] = useState('');
   const [showSlashPopup, setShowSlashPopup] = useState(false);
   const [aiStreaming, setAiStreaming] = useState(false);
@@ -98,39 +146,115 @@ export const DualScreenerView: React.FC<Props> = ({
   const [liveContent, setLiveContent] = useState('');
   const [liveTraces, setLiveTraces] = useState<AiToolCallTrace[]>([]);
   const [liveDeliverable, setLiveDeliverable] = useState<AiScreeningDeliverable | null>(null);
+  const [liveExtensions, setLiveExtensions] = useState<AiCreatedExtensionArtifact[]>([]);
   const [liveSkill, setLiveSkill] = useState<string | undefined>(undefined);
   const [expandedReasonings, setExpandedReasonings] = useState<Record<string, boolean>>({});
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<AiChatMessage[]>(messages);
+  messagesRef.current = messages;
 
-  const runMath = async (overrideReq?: MathScreenerRequest) => {
+  const showToast = (msg: string) => {
+    setStatusBanner(msg);
+    setTimeout(() => setStatusBanner(null), 3600);
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(messages));
+    } catch {
+      // ignore quota limits
+    }
+  }, [messages, storageKey]);
+
+  const runMath = async (overrideReq?: MathScreenerRequest, source: 'math' | 'ai' = 'math') => {
     setRunningMath(true);
     try {
       const target = overrideReq ?? req;
       const out = await window.fdc.executeMathScreener(target);
       setMathRes(out);
+      setResultSource(source);
     } finally {
       setRunningMath(false);
     }
   };
 
-  useEffect(() => {
+  const applyAiExecutedPayloadToWorkbench = useCallback(
+    (payload: AiExecutedScreeningPayload, label?: string) => {
+      if (!payload || payload.rows.length === 0) return;
+      if (payload.filterFormula || payload.scoreFormula) {
+        setReq((prev) => ({
+          ...prev,
+          mode: 'hybrid',
+          conditions: [],
+          filterFormula: payload.filterFormula || prev.filterFormula,
+          scoreFormula: payload.scoreFormula || prev.scoreFormula,
+          sortBy: payload.scoreFormula ? 'model_score' : prev.sortBy,
+          sortOrder: 'DESC',
+        }));
+      }
+      setMathRes({
+        ok: true,
+        elapsedMs: 1,
+        compiledSql: payload.filterFormula
+          ? `-- AI 实测落地公式\n-- Filter: ${payload.filterFormula}\n-- Score: ${payload.scoreFormula || '无'}`
+          : '-- AI 实测 SQL 筛选结果',
+        totalMatched: payload.totalMatched,
+        rows: payload.rows,
+        summary: computeRowsSummary(payload.rows),
+      });
+      setResultSource('ai');
+      setAiSourceLabel(label || payload.filterFormula || 'AI 量化筛选实时落地');
+    },
+    [],
+  );
+
+  const refreshCatalogs = useCallback(() => {
     window.fdc.listMathModels().then(setModels);
     window.fdc.listSkills().then((r) => setSkills(r.skills.filter((s) => s.enabled)));
-    window.fdc.getAiSettings().then(setAiSettings);
-    runMath(BUILTIN_MATH_MODELS[0].request);
+    window.fdc.getLlmRegistry().then(setLlmSnap);
   }, []);
 
-  // Listen to AI streaming events
+  useEffect(() => {
+    refreshCatalogs();
+    if (initialFormula) {
+      const parts = initialFormula.split('|').map((p) => p.trim());
+      const nextReq: MathScreenerRequest = {
+        mode: 'hybrid',
+        logic: 'AND',
+        conditions: [],
+        filterFormula: parts[0] || initialFormula,
+        scoreFormula: parts[1] || '',
+        sortBy: parts[1] ? 'model_score' : 'roe',
+        sortOrder: 'DESC',
+        limit: 100,
+        customSql: DEFAULT_SQL_EXAMPLE,
+      };
+      setReq(nextReq);
+      void runMath(nextReq);
+    } else {
+      void runMath(BUILTIN_MATH_MODELS[0].request);
+    }
+
+    const unsubExt = window.fdc.onExtensionsChanged(() => {
+      refreshCatalogs();
+    });
+    return unsubExt;
+  }, [initialFormula, refreshCatalogs]);
+
+  // Scoped AI stream listener that IMMEDIATELY lands executed screening rows onto the right-hand table!
   useEffect(() => {
     const unsub = window.fdc.onAiStream((evt) => {
+      if (evt.sessionId !== copilotSessionId) return;
+
       if (evt.type === 'start') {
         setAiStreaming(true);
         setLiveReasoning('');
         setLiveContent('');
         setLiveTraces([]);
         setLiveDeliverable(null);
+        setLiveExtensions([]);
         setLiveSkill(evt.activeSkill);
       } else if (evt.type === 'reasoning-delta') {
         setLiveReasoning((prev) => prev + evt.delta);
@@ -146,33 +270,64 @@ export const DualScreenerView: React.FC<Props> = ({
           }
           return [...prev, evt.trace];
         });
+      } else if (evt.type === 'executed-screening') {
+        applyAiExecutedPayloadToWorkbench(evt.payload, 'AI 工具实测命中池');
+      } else if (evt.type === 'extension-created') {
+        setLiveExtensions((prev) => {
+          const rest = prev.filter(
+            (x) => !(x.kind === evt.artifact.kind && x.id === evt.artifact.id),
+          );
+          return [...rest, evt.artifact];
+        });
       } else if (evt.type === 'deliverable') {
         setLiveDeliverable(evt.deliverable);
+        if (evt.deliverable.generatedFormula) {
+          const nextReq: MathScreenerRequest = {
+            mode: 'hybrid',
+            logic: 'AND',
+            conditions: [],
+            filterFormula: evt.deliverable.generatedFormula,
+            scoreFormula: evt.deliverable.scoreFormula || '',
+            sortBy: evt.deliverable.scoreFormula ? 'model_score' : 'roe',
+            sortOrder: 'DESC',
+            limit: 100,
+            customSql: DEFAULT_SQL_EXAMPLE,
+          };
+          setReq(nextReq);
+          setAiSourceLabel(evt.deliverable.title);
+          void runMath(nextReq, 'ai');
+        }
       } else if (evt.type === 'done') {
         setAiStreaming(false);
         setMessages((prev) => [...prev, evt.message]);
+        if (evt.message.executedScreening && evt.message.executedScreening.rows.length > 0) {
+          applyAiExecutedPayloadToWorkbench(
+            evt.message.executedScreening,
+            evt.message.deliverable?.title || 'AI 筛选实测结果',
+          );
+        }
         setLiveReasoning('');
         setLiveContent('');
         setLiveTraces([]);
         setLiveDeliverable(null);
+        setLiveExtensions([]);
       } else if (evt.type === 'error') {
         setAiStreaming(false);
       }
     });
     return unsub;
-  }, []);
+  }, [copilotSessionId, applyAiExecutedPayloadToWorkbench]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, liveReasoning, liveContent, liveTraces, liveDeliverable]);
+  }, [messages, liveReasoning, liveContent, liveTraces, liveDeliverable, liveExtensions]);
 
-  // Handle jump-in prompt from StockDetailDrawer or Skills Hub
   useEffect(() => {
     if (pendingAiPrompt) {
       setScreenerMode('ai');
       const { prompt, stockCode } = pendingAiPrompt;
       onClearPendingAiPrompt();
-      sendAiPrompt(prompt, stockCode);
+      void sendAiPrompt(prompt, stockCode);
     }
   }, [pendingAiPrompt]);
 
@@ -183,7 +338,7 @@ export const DualScreenerView: React.FC<Props> = ({
       customSql: model.request.customSql || req.customSql || DEFAULT_SQL_EXAMPLE,
     };
     setReq(nextReq);
-    runMath(nextReq);
+    void runMath(nextReq, 'math');
   };
 
   const handleAddCondition = () => {
@@ -212,19 +367,22 @@ export const DualScreenerView: React.FC<Props> = ({
     }));
   };
 
-  const handleSaveModel = async () => {
-    if (!saveName.trim()) return;
+  const handleSaveModel = async (overrideName?: string) => {
+    const finalName = (overrideName ?? saveName).trim();
+    if (!finalName) return;
     const { saved, models: nextModels } = await window.fdc.saveMathModel({
-      name: saveName.trim(),
-      description: `自定义公式模型 · ${req.conditions.length} 项可视化条件`,
+      name: finalName,
+      description:
+        resultSource === 'ai'
+          ? `由 AI 选股结果一键固化 · ${req.filterFormula || '自定义公式'}`
+          : `自定义公式模型 · ${req.conditions.length} 项可视化条件`,
       request: req,
     });
     setModels(nextModels);
     setActiveModelId(saved.id);
     setSaveName('');
     setShowSaveBox(false);
-    setStatusBanner(`已保存自定义数学模型「${saved.name}」`);
-    setTimeout(() => setStatusBanner(null), 3000);
+    showToast(`已保存无 AI 数学模型「${saved.name}」`);
   };
 
   const handleDeleteCustomModel = async (id: string) => {
@@ -235,82 +393,103 @@ export const DualScreenerView: React.FC<Props> = ({
     }
   };
 
-  const sendAiPrompt = async (rawPrompt?: string, explicitStock?: string | null) => {
+  const sendAiPrompt = async (
+    rawPrompt?: string,
+    explicitStock?: string | null,
+    forceCreator?: boolean,
+  ) => {
     const text = (rawPrompt ?? inputText).trim();
     if (!text || aiStreaming) return;
     setInputText('');
     setShowSlashPopup(false);
 
+    const prior = messagesRef.current;
     const userMsg: AiChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       content: text,
       createdAt: Date.now(),
     };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    const withUser = [...prior, userMsg];
+    setMessages(withUser);
 
     try {
       await window.fdc.runAiChatTurn(
-        messages.map((m) => ({ role: m.role, content: m.content })),
+        prior.map((m) => ({ role: m.role, content: m.content })),
         text,
         explicitStock !== undefined ? explicitStock : selectedStock,
+        {
+          sessionId: copilotSessionId,
+          creatorMode: forceCreator ?? creatorMode,
+        },
       );
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          role: 'assistant',
-          content: '',
-          error: err instanceof Error ? err.message : String(err),
-          createdAt: Date.now(),
-        },
-      ]);
+      if (messagesRef.current.length === withUser.length) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: 'assistant',
+            content: '',
+            error: err instanceof Error ? err.message : String(err),
+            createdAt: Date.now(),
+          },
+        ]);
+      }
     }
   };
 
-  const handleToggleThinking = async () => {
-    if (!aiSettings) return;
-    const updated = await window.fdc.updateAiSettings({
-      thinkingEnabled: !aiSettings.thinkingEnabled,
-    });
-    setAiSettings(updated);
+  const handleRouteChange = async (routeValue: string) => {
+    const [provId, modId] = routeValue.split('::');
+    if (!provId) return;
+    const next = await window.fdc.selectLlmRoute(provId, modId);
+    setLlmSnap(next);
   };
 
-  const handleImportAiFormulaToMath = (formulaText: string) => {
-    const parts = formulaText.split('|').map((p) => p.trim());
+  const handleToggleThinking = async () => {
+    if (!llmSnap) return;
+    const next = await window.fdc.selectLlmRoute(
+      llmSnap.activeProviderId,
+      llmSnap.activeModel,
+      !llmSnap.thinkingEnabled,
+    );
+    setLlmSnap(next);
+  };
+
+  const handleImportAiFormulaToMath = (filterFormula: string, scoreFormula?: string) => {
     const nextReq: MathScreenerRequest = {
       mode: 'hybrid',
       logic: 'AND',
       conditions: [],
-      filterFormula: parts[0] || formulaText,
-      scoreFormula: parts[1] || req.scoreFormula,
-      sortBy: parts[1] ? 'model_score' : 'roe',
+      filterFormula,
+      scoreFormula: scoreFormula ?? req.scoreFormula,
+      sortBy: scoreFormula || req.scoreFormula ? 'model_score' : 'roe',
       sortOrder: 'DESC',
       limit: 100,
       customSql: req.customSql,
     };
     setReq(nextReq);
     setScreenerMode('math');
-    runMath(nextReq);
-    setStatusBanner('已将 AI 生成的量化公式导入无 AI 数学模型工作台并完成实测！');
-    setTimeout(() => setStatusBanner(null), 3500);
+    void runMath(nextReq, 'ai');
+    showToast('已将 AI 筛选与打分公式载入左侧无 AI 数学模型编辑器，可直接微调参数！');
   };
 
   const handleBatchWatchlist = async (codes: string[]) => {
     if (codes.length === 0) return;
     await window.fdc.batchWatchlist(codes);
     await onRefreshGlobalStats();
-    setStatusBanner(`已将 ${codes.length} 只精选股票批量加入自选股池`);
-    setTimeout(() => setStatusBanner(null), 3000);
+    showToast(`已将 ${codes.length} 只股票批量加入自选股池`);
   };
+
+  const currentRouteValue = llmSnap
+    ? `${llmSnap.activeProviderId}::${llmSnap.activeModel}`
+    : '';
 
   return (
     <div className="h-full flex flex-col overflow-hidden p-5 gap-4">
       {/* Top Dual-Mode Switcher Header */}
-      <div className="flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between gap-4 shrink-0 flex-wrap">
+        <div className="flex items-center gap-3 flex-wrap">
           <div className="flex items-center p-1 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)]">
             <button
               onClick={() => setScreenerMode('math')}
@@ -321,7 +500,7 @@ export const DualScreenerView: React.FC<Props> = ({
               }`}
             >
               <Calculator size={14} />
-              <span>模式一：无 AI 数学模型筛选</span>
+              <span>模式一：无 AI 数学模型编辑器</span>
             </button>
             <button
               onClick={() => setScreenerMode('ai')}
@@ -332,55 +511,67 @@ export const DualScreenerView: React.FC<Props> = ({
               }`}
             >
               <Sparkles size={14} />
-              <span>模式二：DSH 插件 & Skills AI 选股</span>
+              <span>模式二：AI 辅助选股 & 自然语言造工具</span>
             </button>
           </div>
+
           {statusBanner && (
-            <span className="text-xs px-3 py-1 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
-              {statusBanner}
+            <span className="text-xs px-3 py-1 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)] inline-flex items-center gap-1.5">
+              <CheckCircle2 size={13} />
+              <span>{statusBanner}</span>
             </span>
           )}
         </div>
 
-        {screenerMode === 'math' ? (
-          <div className="flex items-center gap-2">
-            <button className="dsh-btn" onClick={() => setShowSaveBox((v) => !v)}>
-              <Save size={13} />
-              <span>保存当前模型</span>
-            </button>
-            <button
-              className="dsh-btn dsh-btn-primary"
-              disabled={runningMath}
-              onClick={() => runMath()}
-            >
-              <Play size={13} />
-              <span>{runningMath ? '计算中...' : '立即运行筛选'}</span>
-            </button>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2">
-            <button className="dsh-btn" onClick={onNavigateSkills}>
-              <Wand2 size={13} />
-              <span>管理插件与 Skills ({skills.length})</span>
-            </button>
-            <button className="dsh-btn" onClick={onNavigateSettings}>
-              <Settings size={13} />
-              <span>
-                {aiSettings?.hasApiKey
-                  ? `DeepSeek (${aiSettings.model})`
-                  : '配置 DeepSeek API Key'}
-              </span>
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2">
+          {screenerMode === 'math' ? (
+            <>
+              <button className="dsh-btn" onClick={() => setShowSaveBox((v) => !v)}>
+                <Save size={13} />
+                <span>保存当前模型</span>
+              </button>
+              <button
+                className="dsh-btn dsh-btn-primary"
+                disabled={runningMath}
+                onClick={() => void runMath(undefined, 'math')}
+              >
+                <Play size={13} />
+                <span>{runningMath ? '计算中...' : '立即运行筛选'}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              {messages.length > 0 && (
+                <button
+                  className="dsh-btn"
+                  onClick={() => {
+                    setMessages([]);
+                    localStorage.removeItem(storageKey);
+                  }}
+                  title="清空左侧 AI 对话记录（右侧已落地的选股结果表保留）"
+                >
+                  <RotateCcw size={13} />
+                  <span>清空对话</span>
+                </button>
+              )}
+              <button className="dsh-btn" onClick={onNavigateSkills}>
+                <Wand2 size={13} />
+                <span>插件与 Skills ({skills.length})</span>
+              </button>
+              <button className="dsh-btn" onClick={onNavigateSettings}>
+                <Settings size={13} />
+                <span>模型与账号</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
-      {/* ==================== MODE 1: NON-AI MATHEMATICAL MODEL WORKBENCH ==================== */}
-      {screenerMode === 'math' && (
-        <div className="flex-1 grid grid-cols-12 gap-4 min-h-0 overflow-hidden">
-          {/* Left Column: Preset Models + Visual Condition Tree + Formula DSL */}
+      {/* ==================== UNIFIED SPLIT WORKBENCH (Left: Math OR AI Copilot | Right: Live Stock Results Table) ==================== */}
+      <div className="flex-1 grid grid-cols-12 gap-4 min-h-0 overflow-hidden">
+        {/* ==================== LEFT COLUMN (5 COLS): MODE 1 MATH EDITOR OR MODE 2 AI COPILOT ==================== */}
+        {screenerMode === 'math' ? (
           <div className="col-span-5 dsh-card flex flex-col overflow-hidden min-h-0">
-            {/* Preset Selector Strip */}
             <div className="p-3 border-b border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-3)]/40 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold">量化模型预设库</span>
@@ -425,7 +616,7 @@ export const DualScreenerView: React.FC<Props> = ({
                     </button>
                     {!m.builtIn && (
                       <button
-                        onClick={() => handleDeleteCustomModel(m.id)}
+                        onClick={() => void handleDeleteCustomModel(m.id)}
                         className="ml-0.5 p-1 text-[var(--dsw-label-tertiary)] hover:text-red-500 cursor-pointer"
                         title="删除自定义模型"
                       >
@@ -444,18 +635,19 @@ export const DualScreenerView: React.FC<Props> = ({
                     placeholder="输入自定义模型名称，如：高股息低PB红利策略"
                     className="dsh-input flex-1"
                   />
-                  <button className="dsh-btn dsh-btn-primary" onClick={handleSaveModel}>
+                  <button
+                    className="dsh-btn dsh-btn-primary"
+                    onClick={() => void handleSaveModel()}
+                  >
                     确认保存
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Editor Scroll Body */}
             <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
               {req.mode === 'hybrid' ? (
                 <>
-                  {/* 1. Visual Factor Condition Tree */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <div className="flex items-center gap-2">
@@ -601,13 +793,12 @@ export const DualScreenerView: React.FC<Props> = ({
 
                       {req.conditions.length === 0 && (
                         <div className="text-xs text-[var(--dsw-label-tertiary)] py-3 text-center border border-dashed border-[var(--dsw-border)] rounded-lg">
-                          当前无可视化卡片条件（可仅用下方数学公式表达式筛选，或点击「添加条件」）
+                          当前使用下方数学公式表达式筛选（亦可点击「添加条件」叠加卡片条件）
                         </div>
                       )}
                     </div>
                   </div>
 
-                  {/* 2. Mathematical Filter Formula DSL */}
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <span className="text-xs font-semibold">
@@ -626,7 +817,6 @@ export const DualScreenerView: React.FC<Props> = ({
                     />
                   </div>
 
-                  {/* 3. Cross-Sectional Composite Scoring Formula DSL */}
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <span className="text-xs font-semibold">
@@ -643,7 +833,6 @@ export const DualScreenerView: React.FC<Props> = ({
                       placeholder="例如: 40 * rank_pct(roe) + 30 * (1 - rank_pct(pe_ttm)) + 30 * rank_pct(ret_20d)"
                       className="w-full p-2.5 rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] font-mono text-xs outline-none focus:border-[var(--dsw-brand)]"
                     />
-                    {/* Quick Insert Function/Factor Chips */}
                     <div className="flex flex-wrap gap-1 mt-1.5">
                       {[
                         'rank_pct(roe)',
@@ -671,7 +860,6 @@ export const DualScreenerView: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  {/* Compiled SQL Transparency Preview */}
                   {mathRes?.compiledSql && (
                     <div className="border-t border-[var(--dsw-border)] pt-2">
                       <button
@@ -690,12 +878,11 @@ export const DualScreenerView: React.FC<Props> = ({
                   )}
                 </>
               ) : (
-                /* DuckDB SQL Expert Editor */
                 <div className="space-y-2 h-full flex flex-col">
                   <div className="text-xs text-[var(--dsw-label-secondary)]">
                     直接对 <code className="font-mono text-[var(--dsw-brand-text)]">v_stock_factors</code>、
                     <code className="font-mono">daily_bars</code>、<code className="font-mono">income_statements</code>{' '}
-                    执行只读分析 SQL（含 <code className="font-mono">thscode</code> 列时自动支持右侧穿透查看）：
+                    执行只读分析 SQL：
                   </div>
                   <textarea
                     value={req.customSql || DEFAULT_SQL_EXAMPLE}
@@ -706,358 +893,239 @@ export const DualScreenerView: React.FC<Props> = ({
               )}
             </div>
           </div>
-
-          {/* Right Column: Math Screening Results & Factor Distribution Summary */}
-          <div className="col-span-7 dsh-card flex flex-col overflow-hidden min-h-0">
-            {mathRes?.error ? (
-              <div className="p-6 text-xs text-red-500 space-y-1">
-                <div className="font-semibold text-sm">模型表达式校验未通过</div>
-                <div className="font-mono">{mathRes.error}</div>
-              </div>
-            ) : (
-              <>
-                <div className="px-4 py-2.5 border-b border-[var(--dsw-border)] flex items-center justify-between gap-2 flex-wrap bg-[var(--dsw-bg-layer-3)]/40 tabular-nums">
-                  <div className="flex items-center gap-3 text-xs">
-                    <span>
-                      命中{' '}
-                      <strong className="text-sm text-[var(--dsw-brand-text)]">
-                        {mathRes?.totalMatched ?? 0}
-                      </strong>{' '}
-                      只股票
-                    </span>
-                    <span className="text-[var(--dsw-label-tertiary)]">
-                      DuckDB 耗时 {mathRes?.elapsedMs ?? 0} ms
-                    </span>
-                    <span className="text-[var(--dsw-label-secondary)]">
-                      中位PE <strong>{fmtNum(mathRes?.summary.medianPe, 1)}</strong>
-                    </span>
-                    <span className="text-[var(--dsw-label-secondary)]">
-                      中位ROE <strong>{fmtNum(mathRes?.summary.medianRoe, 1, '%')}</strong>
-                    </span>
-                    <span className="text-[var(--dsw-label-secondary)]">
-                      20日均收益{' '}
-                      <strong className={priceColorClass(mathRes?.summary.avgRet20d)}>
-                        {fmtSignedPct(mathRes?.summary.avgRet20d)}
-                      </strong>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      className="dsh-btn !h-7 !text-xs"
-                      onClick={() =>
-                        handleBatchWatchlist((mathRes?.rows ?? []).map((r) => r.thscode))
-                      }
-                    >
-                      <Star size={12} />
-                      <span>全部加自选</span>
-                    </button>
-                    <button
-                      className="dsh-btn !h-7 !text-xs"
-                      onClick={async () => {
-                        if (!mathRes?.rows.length) return;
-                        await window.fdc.exportCsv(
-                          buildScreenerCsv(mathRes.rows),
-                          `fdc-math-model-${Date.now()}.csv`,
-                        );
-                      }}
-                    >
-                      <Download size={12} />
-                      <span>导出</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-auto">
-                  <table className="w-full text-xs tabular-nums border-collapse">
-                    <thead className="sticky top-0 bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)] border-b border-[var(--dsw-border)]">
-                      <tr>
-                        <th className="py-2 px-3 text-left font-medium"># / 股票</th>
-                        <th className="py-2 px-2 text-right font-medium">综合打分</th>
-                        <th className="py-2 px-2 text-right font-medium">最新价</th>
-                        <th className="py-2 px-2 text-right font-medium">涨跌幅</th>
-                        <th className="py-2 px-2 text-right font-medium">20日动量</th>
-                        <th className="py-2 px-2 text-right font-medium">PE(TTM)</th>
-                        <th className="py-2 px-2 text-right font-medium">ROE</th>
-                        <th className="py-2 px-2 text-right font-medium">净利同比</th>
-                        <th className="py-2 px-3 text-right font-medium">现金含量</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(mathRes?.rows ?? []).map((r, idx) => (
-                        <tr
-                          key={r.thscode}
-                          onClick={() => onSelectStock(r.thscode)}
-                          className={`border-b border-[var(--dsw-border)] cursor-pointer transition ${
-                            selectedStock === r.thscode
-                              ? 'bg-[var(--dsw-bg-active)]'
-                              : 'hover:bg-[var(--dsw-bg-hover)]'
-                          }`}
-                        >
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[11px] w-5 text-[var(--dsw-label-tertiary)]">
-                                {idx + 1}
-                              </span>
-                              <div>
-                                <div className="font-semibold">{r.name}</div>
-                                <div className="text-[11px] text-[var(--dsw-label-tertiary)] font-mono">
-                                  {r.thscode} · {r.industry || 'A股'}
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-2 text-right">
-                            {r.model_score !== null && r.model_score !== undefined ? (
-                              <div className="inline-flex flex-col items-end gap-0.5">
-                                <span className="font-bold text-[var(--dsw-brand-text)]">
-                                  {r.model_score.toFixed(1)}
-                                </span>
-                                <div className="w-14 h-1 rounded-full bg-[var(--dsw-bg-layer-3)] overflow-hidden">
-                                  <div
-                                    className="h-full bg-[var(--dsw-brand)]"
-                                    style={{
-                                      width: `${Math.max(8, Math.min(100, r.model_score))}%`,
-                                    }}
-                                  />
-                                </div>
-                              </div>
-                            ) : (
-                              '--'
-                            )}
-                          </td>
-                          <td className="py-2.5 px-2 text-right font-medium">
-                            {fmtNum(r.last_price)}
-                          </td>
-                          <td
-                            className={`py-2.5 px-2 text-right font-medium ${priceColorClass(
-                              r.price_change_ratio_pct,
-                            )}`}
-                          >
-                            {fmtSignedPct(r.price_change_ratio_pct)}
-                          </td>
-                          <td className={`py-2.5 px-2 text-right ${priceColorClass(r.ret_20d)}`}>
-                            {fmtSignedPct(r.ret_20d)}
-                          </td>
-                          <td className="py-2.5 px-2 text-right">{fmtNum(r.pe_ttm, 1)}</td>
-                          <td className="py-2.5 px-2 text-right font-semibold">
-                            {fmtNum(r.roe, 1, '%')}
-                          </td>
-                          <td
-                            className={`py-2.5 px-2 text-right ${priceColorClass(
-                              r.net_profit_yoy,
-                            )}`}
-                          >
-                            {fmtSignedPct(r.net_profit_yoy, 1)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right">
-                            {fmtNum(r.net_profit_cash_content, 0, '%')}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ==================== MODE 2: DEEPSEEK HARNESS AI PLUGINS & SKILLS SCREENER ==================== */}
-      {screenerMode === 'ai' && (
-        <div className="flex-1 dsh-card flex flex-col overflow-hidden min-h-0">
-          {/* Conversation & Trajectory Stream */}
-          <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
-            {messages.length === 0 && !aiStreaming && (
-              <div className="max-w-3xl mx-auto py-8 space-y-6">
-                <div className="text-center space-y-2">
-                  <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand)]">
-                    <BrainCircuit size={24} />
-                  </div>
-                  <h2 className="text-lg font-semibold">
-                    DeepSeek Harness 风格 · 插件与渐进式 Skills 投研台
-                  </h2>
-                  <p className="text-xs text-[var(--dsw-label-secondary)] max-w-xl mx-auto">
-                    默认接入 DeepSeek 官方推理引擎，AI 不会心算瞎编财务数字，而是按需加载{' '}
-                    <code className="font-mono text-[var(--dsw-brand-text)]">SKILL.md</code>{' '}
-                    策略规程，调用本地 DuckDB 向量化因子引擎与三表插件完成严谨筛选与交叉审计。
-                  </p>
-                </div>
-
-                {/* Clickable Skill Launch Cards */}
-                <div className="grid grid-cols-2 gap-3">
-                  {skills.map((sk) => (
-                    <button
-                      key={sk.name}
-                      onClick={() => sendAiPrompt(`${sk.slashCommand} `)}
-                      className="text-left p-3.5 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] hover:border-[var(--dsw-brand)] hover:bg-[var(--dsw-bg-hover)] transition cursor-pointer group"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-xs group-hover:text-[var(--dsw-brand-text)]">
-                          {sk.title}
-                        </span>
-                        <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
-                          {sk.slashCommand}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[var(--dsw-label-secondary)] mt-1.5 line-clamp-2">
-                        {sk.description}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Historical Messages */}
-            {messages.map((msg) => (
-              <div key={msg.id} className="max-w-4xl mx-auto">
-                {msg.role === 'user' ? (
-                  <div className="flex justify-end">
-                    <div className="max-w-[78%] px-4 py-2.5 rounded-2xl bg-[var(--dsw-brand)] text-white text-xs whitespace-pre-wrap">
-                      {msg.content}
+        ) : (
+          /* ==================== LEFT COLUMN IN MODE 2: AI COPILOT & CREATOR STREAM ==================== */
+          <div className="col-span-5 dsh-card flex flex-col overflow-hidden min-h-0">
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+              {messages.length === 0 && !aiStreaming && (
+                <div className="space-y-3 py-2">
+                  <div className="p-3 rounded-xl bg-[var(--dsw-brand-soft)]/45 border border-[var(--dsw-brand)]/30 space-y-1">
+                    <div className="text-xs font-semibold flex items-center gap-1.5 text-[var(--dsw-brand-text)]">
+                      <Sparkles size={13} />
+                      <span>AI 选股实时联动右侧结果表</span>
                     </div>
+                    <p className="text-[11.5px] text-[var(--dsw-label-secondary)] leading-relaxed">
+                      AI 调用本地 DuckDB 筛选出的全部命中股票与量化公式会<strong>直接实时刷新到右侧选股结果表</strong>中，绝不丢失；也可开启下方「创造 Skill/插件」一句话构建新扩展。
+                    </p>
                   </div>
-                ) : (
-                  <div className="space-y-3">
-                    {msg.activeSkill && (
-                      <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
-                        <Wand2 size={11} />
-                        <span>已激活技能规程: {msg.activeSkill}</span>
-                      </div>
-                    )}
 
-                    {/* Collapsible DeepSeek Reasoner Thinking Block */}
-                    {msg.reasoning && (
-                      <div className="rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] overflow-hidden">
+                  <button
+                    onClick={() => {
+                      setCreatorMode(true);
+                      setInputText(
+                        '/creator 帮我创建一个筛选高ROE、低资产负债率且净利现金含量>100%的 Skill，顺便在当前库里实测运行一次',
+                      );
+                    }}
+                    className="w-full text-left p-2.5 rounded-xl border border-purple-500/35 bg-purple-500/10 hover:border-purple-400 transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold text-purple-300">
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles size={12} />
+                        <span>用自然语言构建新 Skill 或 Plugin 插件</span>
+                      </span>
+                      <span className="font-mono text-[10.5px]">/creator</span>
+                    </div>
+                    <div className="text-[11px] text-[var(--dsw-label-secondary)] mt-1">
+                      自动校验公式语法、写入本地扩展目录并热挂载生效
+                    </div>
+                  </button>
+
+                  <div className="grid grid-cols-1 gap-2">
+                    {skills
+                      .filter((sk) => sk.name !== 'dsh-extension-creator')
+                      .map((sk) => (
                         <button
-                          onClick={() =>
-                            setExpandedReasonings((p) => ({ ...p, [msg.id]: !p[msg.id] }))
-                          }
-                          className="w-full px-3.5 py-2 flex items-center justify-between text-xs text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] cursor-pointer"
+                          key={sk.name}
+                          onClick={() => void sendAiPrompt(`${sk.slashCommand} `, undefined, false)}
+                          className="text-left p-2.5 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] hover:border-[var(--dsw-brand)] hover:bg-[var(--dsw-bg-hover)] transition cursor-pointer group"
                         >
-                          <span className="flex items-center gap-2 font-medium">
-                            <BrainCircuit size={13} className="text-[var(--dsw-brand)]" />
-                            <span>已深度思考 (DeepSeek Reasoner 推理链)</span>
-                          </span>
-                          {expandedReasonings[msg.id] ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                        </button>
-                        {expandedReasonings[msg.id] && (
-                          <div className="px-3.5 pb-3 pt-1 text-xs text-[var(--dsw-label-secondary)] whitespace-pre-wrap border-t border-[var(--dsw-border)] leading-relaxed">
-                            {msg.reasoning}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-xs group-hover:text-[var(--dsw-brand-text)] truncate">
+                              {sk.title}
+                            </span>
+                            <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)] shrink-0">
+                              {sk.slashCommand}
+                            </span>
                           </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Plugin Tool Trajectory Pills */}
-                    {msg.toolTraces && msg.toolTraces.length > 0 && (
-                      <ToolTrajectoryList traces={msg.toolTraces} />
-                    )}
-
-                    {/* Interactive Stock Screening Deliverable Card */}
-                    {msg.deliverable && (
-                      <DeliverableCard
-                        deliverable={msg.deliverable}
-                        selectedStock={selectedStock}
-                        onSelectStock={onSelectStock}
-                        onBatchWatchlist={handleBatchWatchlist}
-                        onImportFormula={handleImportAiFormulaToMath}
-                      />
-                    )}
-
-                    {msg.error ? (
-                      <div className="p-3.5 rounded-xl border border-red-500/30 bg-red-500/10 text-xs text-red-400 flex items-center justify-between gap-3">
-                        <span>{msg.error}</span>
-                        <button className="dsh-btn !h-7" onClick={onNavigateSettings}>
-                          去配置 API Key
+                          <p className="text-[11.5px] text-[var(--dsw-label-secondary)] mt-1 line-clamp-2">
+                            {sk.description}
+                          </p>
                         </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {messages.map((msg) => (
+                <div key={msg.id} className="space-y-2.5">
+                  {msg.role === 'user' ? (
+                    <div className="flex justify-end">
+                      <div className="max-w-[88%] px-3 py-2 rounded-2xl bg-[var(--dsw-brand)] text-white text-xs whitespace-pre-wrap">
+                        {msg.content}
                       </div>
-                    ) : (
-                      msg.content && (
-                        <div className="p-4 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] text-[13px] leading-relaxed whitespace-pre-wrap">
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {msg.activeSkill && (
+                        <div className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
+                          <Wand2 size={11} />
+                          <span>{msg.activeSkill}</span>
+                        </div>
+                      )}
+
+                      {msg.reasoning && (
+                        <div className="rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] overflow-hidden">
+                          <button
+                            onClick={() =>
+                              setExpandedReasonings((p) => ({ ...p, [msg.id]: !p[msg.id] }))
+                            }
+                            className="w-full px-3 py-1.5 flex items-center justify-between text-[11.5px] text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5 font-medium">
+                              <BrainCircuit size={12} className="text-[var(--dsw-brand)]" />
+                              <span>深度思考链</span>
+                            </span>
+                            {expandedReasonings[msg.id] ? (
+                              <ChevronDown size={12} />
+                            ) : (
+                              <ChevronRight size={12} />
+                            )}
+                          </button>
+                          {expandedReasonings[msg.id] && (
+                            <div className="px-3 pb-2.5 pt-1 text-[11.5px] text-[var(--dsw-label-secondary)] whitespace-pre-wrap border-t border-[var(--dsw-border)]">
+                              {msg.reasoning}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {msg.toolTraces && msg.toolTraces.length > 0 && (
+                        <ExpandableToolTraceList traces={msg.toolTraces} />
+                      )}
+
+                      {msg.createdExtensions &&
+                        msg.createdExtensions.map((ext) => (
+                          <CreatedExtensionCard
+                            key={`${ext.kind}-${ext.id}`}
+                            artifact={ext}
+                            onRunSkill={(cmd) => {
+                              setCreatorMode(false);
+                              void sendAiPrompt(`${cmd} `, undefined, false);
+                            }}
+                            onOpenPluginBoard={onOpenPluginBoardTab}
+                            onOpenPluginsHub={onNavigateSkills}
+                          />
+                        ))}
+
+                      {msg.deliverable && (
+                        <CompactCopilotDeliverable
+                          deliverable={msg.deliverable}
+                          executed={msg.executedScreening}
+                          selectedStock={selectedStock}
+                          onSelectStock={onSelectStock}
+                          onApplyToRightTable={() => {
+                            if (msg.executedScreening && msg.executedScreening.rows.length > 0) {
+                              applyAiExecutedPayloadToWorkbench(
+                                msg.executedScreening,
+                                msg.deliverable?.title,
+                              );
+                            } else if (msg.deliverable?.generatedFormula) {
+                              handleImportAiFormulaToMath(
+                                msg.deliverable.generatedFormula,
+                                msg.deliverable.scoreFormula,
+                              );
+                            }
+                          }}
+                          onEditInMathMode={() => {
+                            const f =
+                              msg.deliverable?.generatedFormula ||
+                              msg.executedScreening?.filterFormula ||
+                              '';
+                            const s =
+                              msg.deliverable?.scoreFormula ||
+                              msg.executedScreening?.scoreFormula;
+                            if (f || s) handleImportAiFormulaToMath(f, s);
+                          }}
+                        />
+                      )}
+
+                      {msg.content && (
+                        <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] text-xs leading-relaxed whitespace-pre-wrap">
                           {msg.content}
                         </div>
-                      )
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+                      )}
 
-            {/* Live Streaming Turn */}
-            {aiStreaming && (
-              <div className="max-w-4xl mx-auto space-y-3">
-                {liveSkill && (
-                  <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
-                    <Wand2 size={11} />
-                    <span>正在执行技能: {liveSkill}</span>
-                  </div>
-                )}
-
-                {liveReasoning && (
-                  <div className="rounded-xl border border-[var(--dsw-brand)]/40 bg-[var(--dsw-bg-base)] p-3.5 space-y-1.5">
-                    <div className="text-xs font-medium text-[var(--dsw-brand-text)] flex items-center gap-2">
-                      <BrainCircuit size={13} className="animate-pulse" />
-                      <span>DeepSeek 正在深度思考...</span>
+                      {msg.error && (
+                        <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-xs text-red-400 flex items-center justify-between gap-2">
+                          <span>{msg.error}</span>
+                          <button className="dsh-btn !h-7 shrink-0" onClick={onNavigateSettings}>
+                            配置模型
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <div className="text-xs text-[var(--dsw-label-secondary)] whitespace-pre-wrap max-h-48 overflow-y-auto">
-                      {liveReasoning}
+                  )}
+                </div>
+              ))}
+
+              {aiStreaming && (
+                <div className="space-y-2">
+                  {liveSkill && (
+                    <div className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]">
+                      <Wand2 size={11} />
+                      <span>正在执行: {liveSkill}</span>
                     </div>
-                  </div>
-                )}
+                  )}
+                  {liveReasoning && (
+                    <div className="rounded-xl border border-[var(--dsw-brand)]/40 bg-[var(--dsw-bg-base)] p-3 space-y-1">
+                      <div className="text-[11.5px] font-medium text-[var(--dsw-brand-text)] flex items-center gap-1.5">
+                        <BrainCircuit size={12} className="animate-pulse" />
+                        <span>思考中...</span>
+                      </div>
+                      <div className="text-[11.5px] text-[var(--dsw-label-secondary)] whitespace-pre-wrap max-h-36 overflow-y-auto">
+                        {liveReasoning}
+                      </div>
+                    </div>
+                  )}
+                  {liveTraces.length > 0 && <ExpandableToolTraceList traces={liveTraces} />}
+                  {liveExtensions.map((ext) => (
+                    <CreatedExtensionCard
+                      key={`${ext.kind}-${ext.id}`}
+                      artifact={ext}
+                      onRunSkill={(cmd) => {
+                        setCreatorMode(false);
+                        void sendAiPrompt(`${cmd} `, undefined, false);
+                      }}
+                      onOpenPluginBoard={onOpenPluginBoardTab}
+                      onOpenPluginsHub={onNavigateSkills}
+                    />
+                  ))}
+                  {liveContent && (
+                    <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] text-xs leading-relaxed whitespace-pre-wrap">
+                      {liveContent}
+                    </div>
+                  )}
+                </div>
+              )}
 
-                {liveTraces.length > 0 && <ToolTrajectoryList traces={liveTraces} />}
+              <div ref={chatEndRef} />
+            </div>
 
-                {liveDeliverable && (
-                  <DeliverableCard
-                    deliverable={liveDeliverable}
-                    selectedStock={selectedStock}
-                    onSelectStock={onSelectStock}
-                    onBatchWatchlist={handleBatchWatchlist}
-                    onImportFormula={handleImportAiFormulaToMath}
-                  />
-                )}
-
-                {liveContent && (
-                  <div className="p-4 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] text-[13px] leading-relaxed whitespace-pre-wrap">
-                    {liveContent}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div ref={chatEndRef} />
-          </div>
-
-          {/* Bottom DSH Rounded Composer with /skill Trigger */}
-          <div className="p-4 border-t border-[var(--dsw-border)] bg-[var(--dsw-bg-base)]">
-            <div className="max-w-4xl mx-auto relative">
+            {/* Compact Composer for Left Copilot Pane */}
+            <div className="p-3 border-t border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] relative">
               {showSlashPopup && skills.length > 0 && (
-                <div className="absolute bottom-full mb-2 left-0 w-96 rounded-xl border border-[var(--dsw-border-strong)] bg-[var(--dsw-bg-elevated)] shadow-xl p-1.5 z-20">
-                  <div className="px-2.5 py-1 text-[11px] text-[var(--dsw-label-tertiary)]">
-                    选择渐进式投研 Skill（DSH Slash Trigger）
-                  </div>
+                <div className="absolute bottom-full mb-2 left-3 right-3 max-h-60 overflow-y-auto rounded-xl border border-[var(--dsw-border-strong)] bg-[var(--dsw-bg-elevated)] shadow-xl p-1.5 z-20">
                   {skills.map((sk) => (
                     <button
                       key={sk.name}
                       onClick={() => {
                         setInputText(`${sk.slashCommand} `);
+                        if (sk.name === 'dsh-extension-creator') setCreatorMode(true);
                         setShowSlashPopup(false);
                       }}
-                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center justify-between gap-2 cursor-pointer"
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center justify-between gap-2 cursor-pointer"
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold truncate">{sk.title}</div>
-                        <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
-                          {sk.description}
-                        </div>
-                      </div>
+                      <span className="text-xs font-medium truncate">{sk.title}</span>
                       <span className="font-mono text-[11px] text-[var(--dsw-brand-text)] shrink-0">
                         {sk.slashCommand}
                       </span>
@@ -1066,7 +1134,13 @@ export const DualScreenerView: React.FC<Props> = ({
                 </div>
               )}
 
-              <div className="rounded-2xl border border-[var(--dsw-border-strong)] bg-[var(--dsw-bg-layer-2)] p-2.5 focus-within:border-[var(--dsw-brand)] transition">
+              <div
+                className={`rounded-xl border bg-[var(--dsw-bg-layer-2)] p-2 transition ${
+                  creatorMode
+                    ? 'border-purple-500/65'
+                    : 'border-[var(--dsw-border-strong)] focus-within:border-[var(--dsw-brand)]'
+                }`}
+              >
                 <textarea
                   rows={2}
                   value={inputText}
@@ -1078,203 +1152,355 @@ export const DualScreenerView: React.FC<Props> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      sendAiPrompt();
+                      void sendAiPrompt();
                     }
                   }}
-                  placeholder="输入 / 唤起投研 Skills（如 /value-moat 筛选护城河低估白马，或输入自然语言让 AI 建模筛选）..."
-                  className="w-full bg-transparent resize-none outline-none text-xs px-1.5 py-1"
+                  placeholder={
+                    creatorMode
+                      ? '用自然语言描述要创建的 Skill 或 Plugin 插件...'
+                      : '输入选股要求（结果将自动填入右侧表格）或 / 调用技能...'
+                  }
+                  className="w-full bg-transparent resize-none outline-none text-xs px-1 py-0.5"
                 />
 
-                <div className="flex items-center justify-between pt-1.5 px-1">
-                  <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center justify-between pt-1.5 gap-1.5 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <select
+                      value={currentRouteValue}
+                      onChange={(e) => void handleRouteChange(e.target.value)}
+                      className="h-6 px-2 rounded-full text-[11px] border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] max-w-[165px] outline-none cursor-pointer"
+                    >
+                      {(llmSnap?.selectableModels ?? []).map((opt) => (
+                        <option key={opt.routeId} value={opt.routeId}>
+                          {opt.usable ? '● ' : '○ '}
+                          {opt.providerName} · {opt.modelId}
+                        </option>
+                      ))}
+                    </select>
+
                     <button
-                      onClick={handleToggleThinking}
-                      className={`px-2.5 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer border transition ${
-                        aiSettings?.thinkingEnabled
+                      onClick={() => void handleToggleThinking()}
+                      className={`h-6 px-2 rounded-full text-[11px] flex items-center gap-1 cursor-pointer border ${
+                        llmSnap?.thinkingEnabled
                           ? 'bg-[var(--dsw-brand-soft)] border-[var(--dsw-brand)] text-[var(--dsw-brand-text)]'
                           : 'border-[var(--dsw-border)] text-[var(--dsw-label-secondary)]'
                       }`}
                     >
-                      <BrainCircuit size={12} />
-                      <span>深度思考 (R1/Reasoner)</span>
+                      <BrainCircuit size={11} />
+                      <span>思考</span>
+                    </button>
+
+                    <button
+                      onClick={() => setCreatorMode((v) => !v)}
+                      className={`h-6 px-2 rounded-full text-[11px] flex items-center gap-1 cursor-pointer border ${
+                        creatorMode
+                          ? 'bg-purple-500/20 border-purple-400 text-purple-300'
+                          : 'border-[var(--dsw-border)] text-[var(--dsw-label-secondary)]'
+                      }`}
+                    >
+                      <Sparkles size={11} />
+                      <span>造工具</span>
                     </button>
 
                     <button
                       onClick={() => setShowSlashPopup((v) => !v)}
-                      className="px-2.5 py-1 rounded-full text-[11.5px] border border-[var(--dsw-border)] text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)] cursor-pointer"
+                      className="h-6 px-2 rounded-full text-[11px] border border-[var(--dsw-border)] text-[var(--dsw-label-secondary)] cursor-pointer"
                     >
-                      / Skills
+                      /Skills
                     </button>
-
-                    {selectedStock && (
-                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)]">
-                        焦点标的: {selectedStock}
-                      </span>
-                    )}
                   </div>
 
                   {aiStreaming ? (
                     <button
                       onClick={() => window.fdc.abortAiChat()}
-                      className="dsh-btn !h-8 !px-3 !bg-red-500 !border-red-500 !text-white"
+                      className="dsh-btn !h-7 !px-2.5 !bg-red-500 !border-red-500 !text-white !text-xs"
                     >
-                      <Square size={12} />
+                      <Square size={11} />
                       <span>停止</span>
                     </button>
                   ) : (
                     <button
-                      onClick={() => sendAiPrompt()}
+                      onClick={() => void sendAiPrompt()}
                       disabled={!inputText.trim()}
-                      className="dsh-btn dsh-btn-primary !h-8 !px-3.5 !rounded-xl"
+                      className="dsh-btn dsh-btn-primary !h-7 !px-3 !text-xs"
                     >
-                      <Send size={13} />
-                      <span>发送</span>
+                      <Send size={12} />
+                      <span>{creatorMode ? '构建' : '发送'}</span>
                     </button>
                   )}
                 </div>
               </div>
             </div>
           </div>
+        )}
+
+        {/* ==================== RIGHT COLUMN (7 COLS): LIVE STOCK RESULTS TABLE (SHARED BY MATH & AI!) ==================== */}
+        <div className="col-span-7 dsh-card flex flex-col overflow-hidden min-h-0">
+          {resultSource === 'ai' && (
+            <div className="px-4 py-2 bg-emerald-500/12 border-b border-emerald-500/30 flex items-center justify-between gap-2 flex-wrap text-xs">
+              <div className="flex items-center gap-2 text-emerald-300 min-w-0">
+                <Sparkles size={13} className="shrink-0" />
+                <span className="truncate">
+                  <strong>AI 筛选结果已实时落地应用：</strong>
+                  {aiSourceLabel}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {screenerMode === 'ai' && (req.filterFormula || req.scoreFormula) && (
+                  <button
+                    onClick={() => setScreenerMode('math')}
+                    className="dsh-btn !h-6 !px-2 !text-[11px]"
+                  >
+                    <Calculator size={11} />
+                    <span>切至模式一微调公式</span>
+                  </button>
+                )}
+                {(req.filterFormula || req.scoreFormula) && (
+                  <button
+                    onClick={() => void handleSaveModel(aiSourceLabel.slice(0, 24) || 'AI量化模型')}
+                    className="dsh-btn !h-6 !px-2 !text-[11px]"
+                  >
+                    <Save size={11} />
+                    <span>一键固化保存</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {mathRes?.error ? (
+            <div className="p-6 text-xs text-red-500 space-y-1">
+              <div className="font-semibold text-sm">模型表达式校验未通过</div>
+              <div className="font-mono">{mathRes.error}</div>
+            </div>
+          ) : (
+            <>
+              <div className="px-4 py-2.5 border-b border-[var(--dsw-border)] flex items-center justify-between gap-2 flex-wrap bg-[var(--dsw-bg-layer-3)]/40 tabular-nums">
+                <div className="flex items-center gap-3 text-xs flex-wrap">
+                  <span>
+                    命中{' '}
+                    <strong className="text-sm text-[var(--dsw-brand-text)]">
+                      {mathRes?.totalMatched ?? 0}
+                    </strong>{' '}
+                    只股票
+                  </span>
+                  <span className="text-[var(--dsw-label-secondary)]">
+                    中位PE <strong>{fmtNum(mathRes?.summary.medianPe, 1)}</strong>
+                  </span>
+                  <span className="text-[var(--dsw-label-secondary)]">
+                    中位ROE <strong>{fmtNum(mathRes?.summary.medianRoe, 1, '%')}</strong>
+                  </span>
+                  <span className="text-[var(--dsw-label-secondary)]">
+                    20日均收益{' '}
+                    <strong className={priceColorClass(mathRes?.summary.avgRet20d)}>
+                      {fmtSignedPct(mathRes?.summary.avgRet20d)}
+                    </strong>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {(mathRes?.rows.length ?? 0) > 0 && (
+                    <button
+                      className="dsh-btn !h-7 !text-xs"
+                      onClick={() =>
+                        onOpenExplorerWithCodes(
+                          (mathRes?.rows ?? []).map((r) => r.thscode),
+                          resultSource === 'ai' ? aiSourceLabel || 'AI 筛选池' : '数学模型命中池',
+                        )
+                      }
+                    >
+                      <Compass size={12} />
+                      <span>推入市场观察</span>
+                    </button>
+                  )}
+                  <button
+                    className="dsh-btn !h-7 !text-xs"
+                    onClick={() =>
+                      void handleBatchWatchlist((mathRes?.rows ?? []).map((r) => r.thscode))
+                    }
+                  >
+                    <Star size={12} />
+                    <span>全部加自选</span>
+                  </button>
+                  <button
+                    className="dsh-btn !h-7 !text-xs"
+                    onClick={async () => {
+                      if (!mathRes?.rows.length) return;
+                      await window.fdc.exportCsv(
+                        buildScreenerCsv(mathRes.rows),
+                        `fdc-screener-${Date.now()}.csv`,
+                      );
+                    }}
+                  >
+                    <Download size={12} />
+                    <span>导出</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-xs tabular-nums border-collapse">
+                  <thead className="sticky top-0 bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)] border-b border-[var(--dsw-border)]">
+                    <tr>
+                      <th className="py-2 px-3 text-left font-medium"># / 股票</th>
+                      <th className="py-2 px-2 text-right font-medium">综合打分</th>
+                      <th className="py-2 px-2 text-right font-medium">最新价</th>
+                      <th className="py-2 px-2 text-right font-medium">涨跌幅</th>
+                      <th className="py-2 px-2 text-right font-medium">20日动量</th>
+                      <th className="py-2 px-2 text-right font-medium">PE(TTM)</th>
+                      <th className="py-2 px-2 text-right font-medium">ROE</th>
+                      <th className="py-2 px-2 text-right font-medium">净利同比</th>
+                      <th className="py-2 px-3 text-right font-medium">现金含量</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(mathRes?.rows ?? []).map((r, idx) => (
+                      <tr
+                        key={r.thscode}
+                        onClick={() => onSelectStock(r.thscode)}
+                        className={`border-b border-[var(--dsw-border)] cursor-pointer transition ${
+                          selectedStock === r.thscode
+                            ? 'bg-[var(--dsw-bg-active)]'
+                            : 'hover:bg-[var(--dsw-bg-hover)]'
+                        }`}
+                      >
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] w-5 text-[var(--dsw-label-tertiary)]">
+                              {idx + 1}
+                            </span>
+                            <div>
+                              <div className="font-semibold">{r.name}</div>
+                              <div className="text-[11px] text-[var(--dsw-label-tertiary)] font-mono">
+                                {r.thscode} · {r.industry || 'A股'}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 text-right">
+                          {r.model_score !== null && r.model_score !== undefined ? (
+                            <div className="inline-flex flex-col items-end gap-0.5">
+                              <span className="font-bold text-[var(--dsw-brand-text)]">
+                                {r.model_score.toFixed(1)}
+                              </span>
+                              <div className="w-14 h-1 rounded-full bg-[var(--dsw-bg-layer-3)] overflow-hidden">
+                                <div
+                                  className="h-full bg-[var(--dsw-brand)]"
+                                  style={{
+                                    width: `${Math.max(8, Math.min(100, r.model_score))}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            '--'
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-medium">
+                          {fmtNum(r.last_price)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right font-medium ${priceColorClass(
+                            r.price_change_ratio_pct,
+                          )}`}
+                        >
+                          {fmtSignedPct(r.price_change_ratio_pct)}
+                        </td>
+                        <td className={`py-2.5 px-2 text-right ${priceColorClass(r.ret_20d)}`}>
+                          {fmtSignedPct(r.ret_20d)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right">{fmtNum(r.pe_ttm, 1)}</td>
+                        <td className="py-2.5 px-2 text-right font-semibold">
+                          {fmtNum(r.roe, 1, '%')}
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right ${priceColorClass(
+                            r.net_profit_yoy,
+                          )}`}
+                        >
+                          {fmtSignedPct(r.net_profit_yoy, 1)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {fmtNum(r.net_profit_cash_content, 0, '%')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 };
 
-const ToolTrajectoryList: React.FC<{ traces: AiToolCallTrace[] }> = ({ traces }) => (
-  <div className="space-y-1.5">
-    {traces.map((t) => (
-      <div
-        key={t.id}
-        className="px-3 py-1.5 rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-3)]/50 flex items-center justify-between gap-3 text-[11.5px]"
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <Wrench
-            size={12}
-            className={
-              t.status === 'running'
-                ? 'text-[var(--dsw-brand)] animate-spin'
-                : t.status === 'error'
-                  ? 'text-red-500'
-                  : 'text-emerald-500'
-            }
-          />
-          <span className="font-mono text-[var(--dsw-brand-text)] shrink-0">{t.toolName}</span>
-          <span className="text-[var(--dsw-label-tertiary)] truncate">{t.resultSummary || t.argsPreview}</span>
-        </div>
-        {t.durationMs !== undefined && (
-          <span className="text-[10.5px] text-[var(--dsw-label-tertiary)] tabular-nums shrink-0">
-            {t.durationMs} ms
-          </span>
-        )}
-      </div>
-    ))}
-  </div>
-);
-
-const DeliverableCard: React.FC<{
+const CompactCopilotDeliverable: React.FC<{
   deliverable: AiScreeningDeliverable;
+  executed?: AiExecutedScreeningPayload;
   selectedStock: string | null;
   onSelectStock: (thscode: string) => void;
-  onBatchWatchlist: (codes: string[]) => void;
-  onImportFormula: (formula: string) => void;
-}> = ({ deliverable, selectedStock, onSelectStock, onBatchWatchlist, onImportFormula }) => (
-  <div className="rounded-xl border border-[var(--dsw-brand)]/45 bg-[var(--dsw-bg-base)] overflow-hidden shadow-sm">
-    <div className="px-4 py-3 bg-[var(--dsw-brand-soft)]/60 border-b border-[var(--dsw-border)] flex items-start justify-between gap-3 flex-wrap">
-      <div>
-        <div className="flex items-center gap-2">
-          <Sparkles size={14} className="text-[var(--dsw-brand)]" />
-          <h3 className="text-sm font-semibold">{deliverable.title}</h3>
-          <span className="dsh-badge bg-[var(--dsw-brand)] text-white">
-            {deliverable.picks.length} 只精选股
-          </span>
-        </div>
-        <p className="text-xs text-[var(--dsw-label-secondary)] mt-1">{deliverable.methodology}</p>
+  onApplyToRightTable: () => void;
+  onEditInMathMode: () => void;
+}> = ({
+  deliverable,
+  executed,
+  selectedStock,
+  onSelectStock,
+  onApplyToRightTable,
+  onEditInMathMode,
+}) => (
+  <div className="rounded-xl border border-[var(--dsw-brand)]/45 bg-[var(--dsw-bg-base)] overflow-hidden">
+    <div className="px-3 py-2.5 bg-[var(--dsw-brand-soft)]/50 border-b border-[var(--dsw-border)] space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold flex items-center gap-1.5">
+          <Sparkles size={12} className="text-[var(--dsw-brand)]" />
+          <span>{deliverable.title}</span>
+        </span>
+        <span className="dsh-badge bg-[var(--dsw-brand)] text-white">
+          {executed?.totalMatched ?? deliverable.picks.length} 只
+        </span>
       </div>
-
-      <div className="flex items-center gap-2">
-        {deliverable.generatedFormula && (
-          <button
-            className="dsh-btn !h-7 !text-xs"
-            onClick={() => onImportFormula(deliverable.generatedFormula!)}
-          >
-            <Calculator size={12} />
-            <span>固化至无AI数学模型</span>
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <button onClick={onApplyToRightTable} className="dsh-btn dsh-btn-primary !h-6 !px-2 !text-[11px]">
+          <span>同步刷新至右侧结果表</span>
+        </button>
+        {(deliverable.generatedFormula || executed?.filterFormula) && (
+          <button onClick={onEditInMathMode} className="dsh-btn !h-6 !px-2 !text-[11px]">
+            <Calculator size={11} />
+            <span>在模式一打开公式</span>
           </button>
         )}
-        <button
-          className="dsh-btn !h-7 !text-xs"
-          onClick={() => onBatchWatchlist(deliverable.picks.map((p) => p.thscode))}
-        >
-          <Star size={12} />
-          <span>一键全加自选</span>
-        </button>
       </div>
     </div>
-
-    <div className="divide-y divide-[var(--dsw-border)]">
-      {deliverable.picks.map((pick) => {
-        const snap = pick.metricsSnapshot;
-        const isSelected = selectedStock === pick.thscode;
-        return (
-          <div
-            key={pick.thscode}
-            onClick={() => onSelectStock(pick.thscode)}
-            className={`p-3.5 cursor-pointer transition ${
-              isSelected ? 'bg-[var(--dsw-bg-active)]' : 'hover:bg-[var(--dsw-bg-hover)]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-sm">{pick.name}</span>
-                <span className="font-mono text-xs text-[var(--dsw-label-tertiary)]">
-                  {pick.thscode}
-                </span>
-                <span
-                  className={`dsh-badge ${
-                    pick.conviction === 'high'
-                      ? 'bg-rise-soft'
-                      : pick.conviction === 'medium'
-                        ? 'bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]'
-                        : 'bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)]'
-                  }`}
-                >
-                  {pick.conviction === 'high'
-                    ? '重点优选'
-                    : pick.conviction === 'medium'
-                      ? '均衡关注'
-                      : '跟踪观察'}
-                </span>
-                <span className="text-xs px-2 py-0.5 rounded bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)]">
-                  {pick.tag}
-                </span>
-              </div>
-
-              {snap && (
-                <div className="flex items-center gap-3 text-xs tabular-nums">
-                  <span>
-                    现价 <strong>{fmtNum(snap.price as number)}</strong>
-                  </span>
-                  <span className={priceColorClass(snap.changePct as number)}>
-                    {fmtSignedPct(snap.changePct as number)}
-                  </span>
-                  <span>PE {fmtNum(snap.pe as number, 1)}</span>
-                  <span>ROE {fmtNum(snap.roe as number, 1, '%')}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="mt-2 text-xs text-[var(--dsw-label-primary)] leading-relaxed">
-              <strong>核心逻辑：</strong>
-              {pick.thesis}
-            </div>
-            <div className="mt-1 text-[11.5px] text-[var(--dsw-label-tertiary)]">
-              <strong>风险跟踪：</strong>
-              {pick.riskNote}
-            </div>
+    <div className="divide-y divide-[var(--dsw-border)] max-h-60 overflow-y-auto">
+      {deliverable.picks.map((p) => (
+        <div
+          key={p.thscode}
+          onClick={() => onSelectStock(p.thscode)}
+          className={`px-3 py-2 cursor-pointer text-xs transition ${
+            selectedStock === p.thscode
+              ? 'bg-[var(--dsw-bg-active)]'
+              : 'hover:bg-[var(--dsw-bg-hover)]'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-semibold">
+              {p.name}{' '}
+              <span className="font-mono text-[11px] text-[var(--dsw-label-tertiary)]">
+                {p.thscode}
+              </span>
+            </span>
+            <span className="text-[11px] text-[var(--dsw-brand-text)]">{p.tag}</span>
           </div>
-        );
-      })}
+          {p.thesis && (
+            <div className="text-[11px] text-[var(--dsw-label-secondary)] mt-0.5 line-clamp-2">
+              {p.thesis}
+            </div>
+          )}
+        </div>
+      ))}
     </div>
   </div>
 );

@@ -1,9 +1,12 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { AutomationSchedulerService } from './automation/automation-scheduler';
 import { FdcDuckDB } from './db/duckdb-engine';
 import { seedDemoUniverse } from './db/seed-demo';
+import { DeepSeekOfficialAccountService } from './harness/deepseek-account';
 import { DeepSeekAgentService } from './harness/deepseek-agent';
+import { LlmProviderRegistry } from './harness/llm-providers';
 import { PluginRegistry } from './harness/plugin-registry';
 import { SkillRegistry } from './harness/skill-registry';
 import { MathScreenerEngine } from './screener/math-engine';
@@ -11,6 +14,7 @@ import { SecretStore } from './security/secret-store';
 import { HITHINK_BASE_URL, ThsAccountPool } from './ths/account-pool';
 import { ThsSyncService } from './ths/sync-service';
 import { FdcAutoUpdater } from './updater/auto-updater';
+import { WorkspaceSessionManager } from './workspace/workspace-manager';
 
 let mainWindow: BrowserWindow | null = null;
 const isolatedPortalWindows = new Map<string, BrowserWindow>();
@@ -24,7 +28,11 @@ interface HostContainer {
   math: MathScreenerEngine;
   skills: SkillRegistry;
   plugins: PluginRegistry;
+  deepseekAccount: DeepSeekOfficialAccountService;
+  llmRegistry: LlmProviderRegistry;
   agent: DeepSeekAgentService;
+  workspaces: WorkspaceSessionManager;
+  automation: AutomationSchedulerService;
   updater: FdcAutoUpdater;
 }
 
@@ -46,8 +54,6 @@ async function bootstrapHost(): Promise<HostContainer> {
   const secrets = new SecretStore(dataDir, safeStorage);
   const db = await FdcDuckDB.open(dataDir);
 
-  // First-time launch convenience: if ticker table is completely empty, auto-seed the 30-stock realistic demo universe
-  // so every chart, factor screener, and AI skill works instantaneously out-of-the-box!
   const initialStats = await db.getCoverageStats();
   if (initialStats.tickerCount === 0) {
     await seedDemoUniverse(db);
@@ -66,33 +72,83 @@ async function bootstrapHost(): Promise<HostContainer> {
     pool,
     syncService: sync,
     skills,
+    onExtensionsChanged: () => {
+      mainWindow?.webContents.send('harness:extensions-changed');
+    },
   });
-  const agent = new DeepSeekAgentService({
+
+  const deepseekAccount = new DeepSeekOfficialAccountService({
     dataDir,
     secrets,
+    openExternalUrl: (url) => shell.openExternal(url),
+    onStateChanged: (st) => {
+      mainWindow?.webContents.send('deepseek-account:state', st);
+    },
+  });
+
+  const llmRegistry = new LlmProviderRegistry({
+    dataDir,
+    secrets,
+    accountService: deepseekAccount,
+  });
+
+  const agent = new DeepSeekAgentService({
+    registry: llmRegistry,
     plugins,
     skills,
   });
+
+  const workspaces = new WorkspaceSessionManager(dataDir);
+
+  const automation = new AutomationSchedulerService({
+    dataDir,
+    db,
+    pool,
+    sync,
+    math,
+    agent,
+    workspaces,
+    onChanged: (tasks) => {
+      mainWindow?.webContents.send('automation:changed', tasks);
+    },
+  });
+  automation.startBackgroundLoop();
+
   const updater = new FdcAutoUpdater((st) => {
     mainWindow?.webContents.send('updater:state', st);
   });
 
-  return { dataDir, secrets, db, pool, sync, math, skills, plugins, agent, updater };
+  return {
+    dataDir,
+    secrets,
+    db,
+    pool,
+    sync,
+    math,
+    skills,
+    plugins,
+    deepseekAccount,
+    llmRegistry,
+    agent,
+    workspaces,
+    automation,
+    updater,
+  };
 }
 
 function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
-    width: 1460,
+    width: 1480,
     height: 920,
     minWidth: 1120,
     minHeight: 700,
-    title: 'FDC · 扶摇金融决策工作台',
-    backgroundColor: '#1b1b1c',
+    title: 'FDC · DeepSeek Harness 风格金融决策工作台',
+    backgroundColor: '#151517',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#00000000',
-      symbolColor: '#8b929e',
-      height: 40,
+      color: '#1b1b1c',
+      symbolColor: '#9ca3af',
+      height: 38,
     },
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -154,17 +210,18 @@ function openIsolatedThsAdminWindow(params: {
 }
 
 function registerIpcHandlers(c: HostContainer): void {
-  // Theme sync for Windows titleBarOverlay
   ipcMain.handle('ui:set-theme', (_e, isDark: boolean) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setTitleBarOverlay({
-        color: isDark ? '#151517' : '#f5f7fa',
-        symbolColor: isDark ? '#afb9c9' : '#4d5e72',
-        height: 40,
+        color: isDark ? '#1b1b1c' : '#ffffff',
+        symbolColor: isDark ? '#a5b0c0' : '#4d5e72',
+        height: 38,
       });
     }
     return true;
   });
+  ipcMain.handle('app:quit', () => app.quit());
+  ipcMain.handle('app:open-config-dir', () => shell.openPath(c.dataDir));
 
   // Database & Market Explorer
   ipcMain.handle('db:stats', () => c.db.getCoverageStats());
@@ -188,12 +245,11 @@ function registerIpcHandlers(c: HostContainer): void {
       filters: [{ name: 'CSV 表格', extensions: ['csv'] }],
     });
     if (res.canceled || !res.filePath) return { saved: false };
-    // UTF-8 BOM for Excel Chinese compatibility
     fs.writeFileSync(res.filePath, '\uFEFF' + csvContent, 'utf-8');
     return { saved: true, filePath: res.filePath };
   });
 
-  // Account Pool & Isolated QR Portal
+  // HiThink Account Pool & Isolated QR Portal
   ipcMain.handle('ths:list-accounts', () => ({
     accounts: c.pool.listAccounts(),
     summary: c.pool.getSummary(),
@@ -249,6 +305,15 @@ function registerIpcHandlers(c: HostContainer): void {
   ipcMain.handle('harness:toggle-plugin', (_e, id: string, enabled: boolean) =>
     c.plugins.togglePlugin(id, enabled),
   );
+  ipcMain.handle('harness:delete-plugin', (_e, id: string) =>
+    c.plugins.deleteCustomPlugin(id),
+  );
+  ipcMain.handle('harness:run-plugin-board', (_e, id: string) =>
+    c.plugins.runPluginBoardQuery(id),
+  );
+  ipcMain.handle('harness:invoke-tool', (_e, toolName: string, args?: Record<string, any>) =>
+    c.plugins.invokeTool(toolName, args || {}, {}),
+  );
   ipcMain.handle('harness:list-skills', () => ({
     skills: c.skills.listSummaries(),
     userSkillsDir: c.skills.getUserSkillsDir(),
@@ -267,16 +332,93 @@ function registerIpcHandlers(c: HostContainer): void {
   });
   ipcMain.handle('harness:open-folder', (_e, targetPath: string) => shell.openPath(targetPath));
 
-  // DeepSeek Official LLM & Agent Stream
+  // DeepSeek Official Account OAuth & Balance
+  ipcMain.handle('deepseek-account:get-state', () => c.deepseekAccount.getState());
+  ipcMain.handle('deepseek-account:refresh', () => c.deepseekAccount.refreshDetails());
+  ipcMain.handle('deepseek-account:sign-in', () => c.deepseekAccount.startSignIn());
+  ipcMain.handle('deepseek-account:cancel-sign-in', () => c.deepseekAccount.cancelSignIn());
+  ipcMain.handle('deepseek-account:sign-out', () => c.deepseekAccount.signOut());
+
+  // Multi-Provider LLM Registry
+  ipcMain.handle('llm:get-registry', () => c.llmRegistry.getSnapshot());
+  ipcMain.handle('llm:select-route', (_e, providerId: string, modelId?: string, thinking?: boolean) =>
+    c.llmRegistry.selectActiveRoute(providerId, modelId, thinking),
+  );
+  ipcMain.handle('llm:upsert-provider', (_e, input) => c.llmRegistry.upsertProvider(input));
+  ipcMain.handle('llm:remove-provider', (_e, id: string) => c.llmRegistry.removeProvider(id));
+
+  // AI Agent Chat & Legacy Compat
   ipcMain.handle('ai:get-settings', () => c.agent.getSettings());
   ipcMain.handle('ai:update-settings', (_e, patch) => c.agent.updateSettings(patch));
-  ipcMain.handle('ai:discover-models', () => c.agent.discoverModels());
-  ipcMain.handle('ai:chat-turn', (_e, history, prompt, contextStockCode) =>
-    c.agent.runChatTurn(history, prompt, contextStockCode, (evt) => {
-      mainWindow?.webContents.send('ai:stream', evt);
-    }),
+  ipcMain.handle('ai:discover-models', (_e, providerId?: string) =>
+    c.agent.discoverModels(providerId),
+  );
+  ipcMain.handle(
+    'ai:chat-turn',
+    (_e, history, prompt, contextStockCode, turnOptions) =>
+      c.agent.runChatTurn(
+        history,
+        prompt,
+        contextStockCode,
+        (evt) => {
+          mainWindow?.webContents.send('ai:stream', evt);
+        },
+        turnOptions || {},
+      ),
   );
   ipcMain.handle('ai:abort', () => c.agent.abortCurrentRun());
+
+  // Workspaces (Folders) & Persistent Mounted Sessions
+  ipcMain.handle('ws:list', () => c.workspaces.listSnapshot());
+  ipcMain.handle('ws:create', (_e, input) => {
+    const created = c.workspaces.createWorkspace(input);
+    return { created, ...c.workspaces.listSnapshot() };
+  });
+  ipcMain.handle('ws:pick-directory', async () => {
+    const res = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择要挂载为工作区的本地文件夹',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return { picked: false };
+    const pickedPath = res.filePaths[0];
+    const name = path.basename(pickedPath) || '本地工作目录';
+    const created = c.workspaces.createWorkspace({ name, customPath: pickedPath });
+    return { picked: true, created, ...c.workspaces.listSnapshot() };
+  });
+  ipcMain.handle('ws:update', (_e, id: string, patch) => {
+    c.workspaces.updateWorkspace(id, patch);
+    return c.workspaces.listSnapshot();
+  });
+  ipcMain.handle('ws:delete', (_e, id: string) => {
+    c.workspaces.deleteWorkspace(id);
+    return c.workspaces.listSnapshot();
+  });
+  ipcMain.handle('ws:create-session', (_e, input) => {
+    const session = c.workspaces.createSession(input);
+    return { session, ...c.workspaces.listSnapshot() };
+  });
+  ipcMain.handle('ws:get-session', (_e, sessionId: string) => c.workspaces.getSession(sessionId));
+  ipcMain.handle('ws:save-session-messages', (_e, sessionId: string, messages, focusStock) => {
+    const session = c.workspaces.saveSessionMessages(sessionId, messages, focusStock);
+    return { session, ...c.workspaces.listSnapshot() };
+  });
+  ipcMain.handle('ws:update-session-meta', (_e, sessionId: string, patch) => {
+    c.workspaces.updateSessionMeta(sessionId, patch);
+    return c.workspaces.listSnapshot();
+  });
+  ipcMain.handle('ws:delete-session', (_e, sessionId: string) => {
+    c.workspaces.deleteSession(sessionId);
+    return c.workspaces.listSnapshot();
+  });
+
+  // Automation / Scheduled Tasks
+  ipcMain.handle('auto:list', () => c.automation.listTasks());
+  ipcMain.handle('auto:upsert', (_e, input) => c.automation.upsertTask(input));
+  ipcMain.handle('auto:toggle', (_e, id: string, enabled: boolean) =>
+    c.automation.toggleTask(id, enabled),
+  );
+  ipcMain.handle('auto:delete', (_e, id: string) => c.automation.deleteTask(id));
+  ipcMain.handle('auto:run-now', (_e, id: string) => c.automation.runTaskNow(id));
 
   // GitHub Auto-Updater
   ipcMain.handle('updater:get-state', () => c.updater.getState());
@@ -291,28 +433,38 @@ app.whenReady().then(async () => {
   registerIpcHandlers(host);
   mainWindow = createMainWindow();
 
-  // Gentle non-blocking update check 4 seconds after launch when packaged
+  if (host.deepseekAccount.getState().signedIn) {
+    void host.deepseekAccount.refreshDetails().catch(() => undefined);
+  }
+
   if (app.isPackaged) {
     setTimeout(() => {
       host?.updater.checkForUpdates().catch(() => undefined);
     }, 4000);
   }
 
-  // Automated UI smoke-test hook (only runs when FDC_SMOKE_SCREENSHOT_PATH is set)
   const smokeShotPath = process.env.FDC_SMOKE_SCREENSHOT_PATH;
   if (smokeShotPath && mainWindow) {
+    const openSettingsInSmoke = process.env.FDC_SMOKE_OPEN_SETTINGS === '1';
     mainWindow.webContents.once('did-finish-load', () => {
       setTimeout(async () => {
         try {
+          if (openSettingsInSmoke && mainWindow && !mainWindow.isDestroyed()) {
+            await mainWindow.webContents.executeJavaScript(
+              `document.querySelector('[data-fdc-open-settings]')?.click()`,
+            );
+            await new Promise((r) => setTimeout(r, 500));
+          }
           if (mainWindow && !mainWindow.isDestroyed()) {
             const img = await mainWindow.webContents.capturePage();
             fs.writeFileSync(smokeShotPath, img.toPNG());
           }
         } finally {
+          host?.automation.stopBackgroundLoop();
           host?.db.close();
           app.quit();
         }
-      }, 2200);
+      }, 2000);
     });
   }
 
@@ -325,6 +477,7 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    host?.automation.stopBackgroundLoop();
     host?.db.close();
     app.quit();
   }

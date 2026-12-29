@@ -1,7 +1,7 @@
 {
   "name": "fdc-desktop",
   "productName": "FDC 扶摇金融决策台",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "FDC (Financial Decision Console) — 同花顺多账号并发采集 + 双模（无AI数学模型 & DeepSeek Harness 插件/Skills）股票研究与筛选工作台",
   "author": "mimizmi",
   "license": "MIT",

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { FACTOR_CATALOG } from '../../shared/factors';
 import type {
+  AiCreatedExtensionArtifact,
+  AiExecutedScreeningPayload,
   AiScreeningDeliverable,
+  CustomPluginBoardSpec,
   FdcPluginManifest,
   PluginToolManifest,
 } from '../../shared/types';
@@ -14,7 +18,10 @@ import { SkillRegistry } from './skill-registry';
 
 export interface ToolExecutionContext {
   onDeliverable?: (deliverable: AiScreeningDeliverable) => void;
+  onExecutedScreening?: (payload: AiExecutedScreeningPayload) => void;
+  onExtensionCreated?: (artifact: AiCreatedExtensionArtifact) => void;
   onSkillActivated?: (skillName: string) => void;
+  onExtensionsMutated?: () => void;
 }
 
 interface InternalToolRegistration {
@@ -28,11 +35,32 @@ interface InternalPluginRecord {
   tools: InternalToolRegistration[];
 }
 
+export interface CustomDeclarativeToolSpec {
+  name: string;
+  description: string;
+  kind: 'sql' | 'formula';
+  sql?: string;
+  filterFormula?: string;
+  scoreFormula?: string;
+  limit?: number;
+}
+
+export interface CustomDeclarativePluginFile {
+  id: string;
+  name: string;
+  version: string;
+  author?: string;
+  description: string;
+  category?: 'data' | 'quant' | 'research' | 'workflow';
+  tools: CustomDeclarativeToolSpec[];
+  board?: CustomPluginBoardSpec;
+}
+
 /**
- * Mirrors DeepSeek Harness "Everything is a Plugin" microkernel:
- * Every capability (DuckDB Analytics, Deterministic Math Screener, Financial Inspector,
- * HiThink Live Account-Pool Fetcher, Progressive Skill Loader, Deliverable Publisher)
- * is mounted as an independent toggleable plugin exposing typed LLM tools.
+ * Mirrors DeepSeek Harness "Everything is a Plugin" microkernel + Hot-Reloadable Creator Runtime:
+ * - Built-in plugins for Skill Loading, Deterministic Math Screening, DuckDB Warehouse, HiThink Live API, Deliverables
+ * - Built-in `@fdc/plugin-harness-creator` allowing AI to inspect schemas, dry-run validate against DuckDB,
+ *   and hot-create/modify/remove `SKILL.md` skills and `.plugin.json` plugins (with live tools & custom UI board tabs!)
  */
 export class PluginRegistry {
   private plugins = new Map<string, InternalPluginRecord>();
@@ -43,6 +71,7 @@ export class PluginRegistry {
   private pool: ThsAccountPool;
   private syncService: ThsSyncService;
   private skills: SkillRegistry;
+  private onExtensionsChanged?: () => void;
 
   constructor(deps: {
     dataDir: string;
@@ -51,12 +80,14 @@ export class PluginRegistry {
     pool: ThsAccountPool;
     syncService: ThsSyncService;
     skills: SkillRegistry;
+    onExtensionsChanged?: () => void;
   }) {
     this.db = deps.db;
     this.mathEngine = deps.mathEngine;
     this.pool = deps.pool;
     this.syncService = deps.syncService;
     this.skills = deps.skills;
+    this.onExtensionsChanged = deps.onExtensionsChanged;
     this.userPluginsDir = path.join(deps.dataDir, 'plugins');
     fs.mkdirSync(this.userPluginsDir, { recursive: true });
     this.stateStore = new JsonStateStore<{ disabledPlugins: string[] }>(
@@ -65,12 +96,21 @@ export class PluginRegistry {
       { disabledPlugins: [] },
     );
 
-    this.registerBuiltInPlugins();
-    this.loadExternalDeclarativePlugins();
+    this.rebuildAllPlugins();
+  }
+
+  setExtensionsChangedListener(cb: () => void): void {
+    this.onExtensionsChanged = cb;
   }
 
   getUserPluginsDir(): string {
     return this.userPluginsDir;
+  }
+
+  rebuildAllPlugins(): void {
+    this.plugins.clear();
+    this.registerBuiltInPlugins();
+    this.loadExternalDeclarativePlugins();
   }
 
   private registerPlugin(
@@ -97,12 +137,12 @@ export class PluginRegistry {
   }
 
   private registerBuiltInPlugins(): void {
-    // 1. Progressive Skill Loader Plugin (mirrors @deepseek-ai/dsh-tool-skill)
+    // 1. Progressive Skill Loader Plugin
     this.registerPlugin(
       {
         id: '@fdc/plugin-tool-skill',
         name: 'DSH 渐进式技能加载器',
-        version: '1.0.0',
+        version: '1.1.0',
         author: 'FDC Core',
         description: '按需渐进式加载 SKILL.md 投资分析规程，平时仅保留轻量摘要以节省上下文并提升推理专注度。',
         category: 'workflow',
@@ -118,7 +158,7 @@ export class PluginRegistry {
             properties: {
               name: {
                 type: 'string',
-                description: 'Skill 名称或斜杠命令，例如 value-moat-screener',
+                description: 'Skill 名称或斜杠命令，例如 value-moat-screener 或 dsh-extension-creator',
               },
             },
             required: ['name'],
@@ -149,9 +189,9 @@ export class PluginRegistry {
       {
         id: '@fdc/plugin-math-screener',
         name: '无幻觉向量化因子选股引擎',
-        version: '1.0.0',
+        version: '1.1.0',
         author: 'FDC Quant',
-        description: '让 AI 调用底层确定性数学公式与横截面分位打分引擎初筛全市场股票，杜绝大模型心算财务数字产生幻觉。',
+        description: '让 AI 调用底层确定性数学公式与横截面分位打分引擎初筛全市场股票，并将筛选结果自动同步至选股工作台。',
         category: 'quant',
         builtIn: true,
       },
@@ -191,24 +231,38 @@ export class PluginRegistry {
               },
             },
           },
-          execute: async (args) => {
+          execute: async (args, ctx) => {
+            const filterFormula = String(args.filterFormula ?? '');
+            const scoreFormula = String(args.scoreFormula ?? '');
             const res = await this.mathEngine.execute({
               mode: 'hybrid',
               logic: 'AND',
               conditions: [],
-              filterFormula: String(args.filterFormula ?? ''),
-              scoreFormula: String(args.scoreFormula ?? ''),
-              sortBy: String(args.sortBy || (args.scoreFormula ? 'model_score' : 'turnover')),
+              filterFormula,
+              scoreFormula,
+              sortBy: String(args.sortBy || (scoreFormula ? 'model_score' : 'turnover')),
               sortOrder: args.sortOrder === 'ASC' ? 'ASC' : 'DESC',
               onlyWatchlist: Boolean(args.onlyWatchlist),
-              limit: Math.min(40, Math.max(1, Number(args.limit ?? 15))),
+              limit: Math.min(50, Math.max(1, Number(args.limit ?? 15))),
             });
             if (!res.ok) {
               return { ok: false, error: res.error };
             }
+
+            if (res.rows.length > 0) {
+              ctx.onExecutedScreening?.({
+                filterFormula,
+                scoreFormula,
+                totalMatched: res.totalMatched,
+                rows: res.rows,
+              });
+            }
+
             return {
               ok: true,
               totalMatched: res.totalMatched,
+              filterFormula,
+              scoreFormula,
               summary: res.summary,
               candidates: res.rows.map((r) => ({
                 thscode: r.thscode,
@@ -240,7 +294,7 @@ export class PluginRegistry {
       {
         id: '@fdc/plugin-market-warehouse',
         name: '本地金融数仓与三表深研插件',
-        version: '1.0.0',
+        version: '1.1.0',
         author: 'FDC Data',
         description: '提供本地 DuckDB 市场概览、只读 SQL 跨表统计及单股三大财务报表/五维24项官方指标深度穿透查询。',
         category: 'data',
@@ -261,7 +315,7 @@ export class PluginRegistry {
         },
         {
           name: 'inspect_stock_financials',
-          description: '查询指定股票（支持传入最多 5 个 thscode 批量对比）的完整行情技术面、估值、24项五维财务指标与多期利润表/资产负债表/现金流量表。',
+          description: '查询指定股票（最多 5 个 thscode 批量对比）的完整行情技术面、估值、24项五维财务指标与多期利润表/资产负债表/现金流量表。',
           parametersSchema: {
             type: 'object',
             properties: {
@@ -312,12 +366,13 @@ export class PluginRegistry {
             properties: {
               sql: {
                 type: 'string',
-                description: '只读 DuckDB SELECT 查询语句（建议包含 LIMIT 30）',
+                description: '只读 DuckDB SELECT 查询语句（建议包含 thscode, name 列并加 LIMIT 30）',
               },
             },
             required: ['sql'],
           },
-          execute: async (args) => {
+          execute: async (args, ctx) => {
+            const sql = String(args.sql ?? '');
             const res = await this.mathEngine.execute({
               mode: 'sql',
               logic: 'AND',
@@ -327,8 +382,16 @@ export class PluginRegistry {
               sortBy: 'turnover',
               sortOrder: 'DESC',
               limit: 40,
-              customSql: String(args.sql ?? ''),
+              customSql: sql,
             });
+            if (res.ok && res.rows.length > 0) {
+              ctx.onExecutedScreening?.({
+                filterFormula: '',
+                scoreFormula: '',
+                totalMatched: res.rows.length,
+                rows: res.rows,
+              });
+            }
             return res.ok
               ? { ok: true, rowCount: res.totalMatched, columns: res.columns, rows: res.rawRows }
               : { ok: false, error: res.error };
@@ -337,12 +400,12 @@ export class PluginRegistry {
       ],
     );
 
-    // 4. HiThink Official API Live Connector via Concurrent Account Pool
+    // 4. HiThink Official API Live Connector
     this.registerPlugin(
       {
         id: '@fdc/plugin-hithink-live',
         name: '同花顺扶摇实时取数连接器',
-        version: '1.0.0',
+        version: '1.1.0',
         author: 'FDC Connector',
         description: '通过同花顺多账号并发调度池即时搜索标的或拉取某只股票的最新官方实时行情、K线与三表入库。',
         category: 'data',
@@ -411,10 +474,10 @@ export class PluginRegistry {
     this.registerPlugin(
       {
         id: '@fdc/plugin-decision-deliverable',
-        name: 'AI 选股交付单与自选联动插件',
-        version: '1.0.0',
+        name: 'AI 选股交付单与工作台联动插件',
+        version: '1.1.0',
         author: 'FDC Research',
-        description: '在对话流中渲染结构化选股结果卡片，支持一键同步至主研究表、批量加入自选股或固化为无AI数学模型。',
+        description: '在对话流中渲染结构化选股结果卡片，支持一键推入市场观察页、导入选股工作台、保存数学模型或加入自选股。',
         category: 'research',
         builtIn: true,
       },
@@ -422,7 +485,7 @@ export class PluginRegistry {
         {
           name: 'publish_screening_result',
           description:
-            '当完成股票筛选或对比研究后，调用此工具将精选股票池渲染为工作台可交互交付卡片（用户点击任意股票即可联动展开K线与三表详情）。',
+            '当完成股票筛选或对比研究后，调用此工具将精选股票池渲染为工作台可交互交付卡片（支持一键应用到选股工作台、市场观察页与自选股池）。',
           parametersSchema: {
             type: 'object',
             properties: {
@@ -431,7 +494,11 @@ export class PluginRegistry {
               skillUsed: { type: 'string', description: '本次遵循的 Skill 名称（可选）' },
               generatedFormula: {
                 type: 'string',
-                description: '可选：可复用的无AI过滤公式（如 "pe_ttm > 0 and pe_ttm < 25 and roe >= 15"）',
+                description: '可复用的无AI过滤公式（如 "pe_ttm > 0 and pe_ttm < 25 and roe >= 15"）',
+              },
+              scoreFormula: {
+                type: 'string',
+                description: '可选横截面综合打分公式（如 "50 * rank_pct(roe) + 50 * (1 - rank_pct(pe_ttm))"）',
               },
               picks: {
                 type: 'array',
@@ -458,7 +525,6 @@ export class PluginRegistry {
           },
           execute: async (args, ctx) => {
             const picksRaw: any[] = Array.isArray(args.picks) ? args.picks : [];
-            // Enrich metricsSnapshot from local DuckDB so the card always displays exact verified numbers!
             const enrichedPicks = [];
             for (const p of picksRaw) {
               const code = String(p.thscode ?? '').toUpperCase();
@@ -492,6 +558,7 @@ export class PluginRegistry {
               methodology: String(args.methodology ?? ''),
               skillUsed: args.skillUsed ? String(args.skillUsed) : undefined,
               generatedFormula: args.generatedFormula ? String(args.generatedFormula) : undefined,
+              scoreFormula: args.scoreFormula ? String(args.scoreFormula) : undefined,
               picks: enrichedPicks,
               createdAt: Date.now(),
             };
@@ -499,8 +566,471 @@ export class PluginRegistry {
             return {
               ok: true,
               deliveredCount: enrichedPicks.length,
-              note: '已成功向用户界面推送可交互选股交付卡。',
+              note: '已成功向用户工作台推送可交互选股交付卡。',
             };
+          },
+        },
+      ],
+    );
+
+    // 6. DeepSeek Harness Creator Engine Plugin: Build/Modify/Remove Skills & Plugins via Natural Language!
+    this.registerPlugin(
+      {
+        id: '@fdc/plugin-harness-creator',
+        name: 'DSH 自然语言 Skill & Plugin 构建器 (Creator)',
+        version: '1.0.0',
+        author: 'FDC Creator',
+        description: '模仿 DeepSeek Harness Creator 能力：允许通过自然语言查询运行时 Schema、实测校验 SQL/公式，并热安装持久化 SKILL.md 技能与自定义分析插件/看板。',
+        category: 'workflow',
+        builtIn: true,
+      },
+      [
+        {
+          name: 'inspect_extension_runtime',
+          description:
+            '构建或修改 Skill / Plugin 前必调：读取本地 DuckDB 所有表名与 v_stock_factors 精确字段字典、数学公式函数列表及当前已安装的 Plugins 与 Skills 清单（类似 DSH cordis_inspect）。',
+          parametersSchema: { type: 'object', properties: {} },
+          execute: async () => ({
+            tables: {
+              v_stock_factors: FACTOR_CATALOG.map((f) => ({
+                column: f.field,
+                label: f.label,
+                unit: f.unit,
+              })),
+              extra_v_stock_factors_columns: [
+                'thscode',
+                'ticker',
+                'name',
+                'exchange',
+                'industry',
+                'list_date',
+                'in_watchlist',
+                'operating_income',
+                'parent_holder_net_profit',
+                'research_and_development_expenses',
+                'act_cash_flow_net',
+                'assets_total',
+                'holder_equity_total',
+              ],
+              income_statements: [
+                'thscode',
+                'period',
+                'fiscal_year',
+                'fiscal_period',
+                'period_end_ms',
+                'operating_income',
+                'operating_costs',
+                'sales_fee',
+                'manage_fee',
+                'research_and_development_expenses',
+                'operating_profit',
+                'net_profit',
+                'parent_holder_net_profit',
+                'basic_eps',
+              ],
+              balance_sheets: [
+                'thscode',
+                'period',
+                'fiscal_year',
+                'fiscal_period',
+                'period_end_ms',
+                'assets_total',
+                'total_current_assets',
+                'cash',
+                'accounts_receivable',
+                'total_debt',
+                'holder_equity_total',
+              ],
+              cash_flow_statements: [
+                'thscode',
+                'period',
+                'fiscal_year',
+                'fiscal_period',
+                'period_end_ms',
+                'act_cash_flow_net',
+                'invest_cash_flow_net',
+                'financing_cash_flow_net',
+                'pay_fixed_assets_etc_cash',
+                'pay_dividends_profits_interest_cash',
+              ],
+              daily_bars: ['thscode', 'date_ms', 'open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover'],
+            },
+            formulaFunctions: [
+              'abs(x)',
+              'sqrt(x)',
+              'ln(x)',
+              'log10(x)',
+              'min(a,b)',
+              'max(a,b)',
+              'clamp(x,lo,hi)',
+              'coalesce(x,fallback)',
+              'if(cond,t,f)',
+              'rank_pct(x)',
+              'zscore(x)',
+            ],
+            installedSkills: this.skills.listSummaries().map((s) => ({
+              name: s.name,
+              title: s.title,
+              slashCommand: s.slashCommand,
+              builtIn: s.builtIn,
+            })),
+            installedPlugins: this.listPlugins().map((p) => ({
+              id: p.id,
+              name: p.name,
+              builtIn: p.builtIn,
+              tools: p.tools.map((t) => t.name),
+              hasBoard: Boolean(p.board),
+            })),
+          }),
+        },
+        {
+          name: 'create_or_update_skill',
+          description:
+            '通过自然语言创建或更新一个持久化投研 Skill（写入本地 skills/<name>/SKILL.md 并立即热生效）。若附带 testFilterFormula 会先在 DuckDB 上实测验证语法与命中数量！',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              name: {
+                type: 'string',
+                description: '英文短横线标识，例如 dividend-cash-shield',
+              },
+              title: {
+                type: 'string',
+                description: 'Skill 中文标题，例如「高股息真现金流防御选股」',
+              },
+              description: {
+                type: 'string',
+                description: '一句话摘要（平时渐进式暴露给模型目录）',
+              },
+              slashCommand: {
+                type: 'string',
+                description: '快捷触发斜杠命令，如 /dividend-shield',
+              },
+              tags: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '标签数组，如 ["红利", "低波动", "现金流"]',
+              },
+              markdownBody: {
+                type: 'string',
+                description: '完整的 SKILL.md 投研执行规程正文（建议包含明确的量化初筛公式、三表核查项与交付规范）',
+              },
+              testFilterFormula: {
+                type: 'string',
+                description: '可选：用于构建前在 DuckDB 上实测校验的过滤公式，防止写入错误字段名',
+              },
+              testScoreFormula: {
+                type: 'string',
+                description: '可选：用于实测校验的综合打分公式',
+              },
+            },
+            required: ['name', 'title', 'description', 'markdownBody'],
+          },
+          execute: async (args, ctx) => {
+            let dryRunSummary = '已通过格式校验并持久化落盘';
+            if (args.testFilterFormula || args.testScoreFormula) {
+              const check = await this.mathEngine.execute({
+                mode: 'hybrid',
+                logic: 'AND',
+                conditions: [],
+                filterFormula: String(args.testFilterFormula ?? ''),
+                scoreFormula: String(args.testScoreFormula ?? ''),
+                sortBy: args.testScoreFormula ? 'model_score' : 'turnover',
+                sortOrder: 'DESC',
+                limit: 5,
+              });
+              if (!check.ok) {
+                return {
+                  ok: false,
+                  error: `公式实测未通过，请修正字段或语法后重试: ${check.error}`,
+                };
+              }
+              const sampleNames = check.rows.map((r) => r.name).join('、');
+              dryRunSummary = `实测公式通过：当前数仓命中 ${check.totalMatched} 只标的${sampleNames ? `（前排：${sampleNames}）` : ''}`;
+            }
+
+            const saved = this.skills.saveSkill({
+              name: String(args.name),
+              title: String(args.title),
+              description: String(args.description),
+              tags: Array.isArray(args.tags) ? args.tags.map(String) : ['AI构建'],
+              slashCommand: args.slashCommand ? String(args.slashCommand) : undefined,
+              markdownBody: String(args.markdownBody),
+            });
+
+            const artifact: AiCreatedExtensionArtifact = {
+              kind: 'skill',
+              id: saved.name,
+              title: saved.title,
+              description: saved.description,
+              slashCommand: saved.slashCommand,
+              dryRunSummary,
+              filePath: saved.filePath,
+              createdAt: Date.now(),
+            };
+            ctx.onExtensionCreated?.(artifact);
+            ctx.onExtensionsMutated?.();
+            this.onExtensionsChanged?.();
+
+            return {
+              ok: true,
+              skill: {
+                name: saved.name,
+                title: saved.title,
+                slashCommand: saved.slashCommand,
+                filePath: saved.filePath,
+              },
+              dryRunSummary,
+            };
+          },
+        },
+        {
+          name: 'create_or_update_plugin',
+          description:
+            '通过自然语言创建或更新一个热挂载 FDC 插件（写入 plugins/<slug>.plugin.json 并立即注入运行时）！支持注册自定义 DuckDB SQL 工具、数学公式工具以及可独立在居中多标签栏打开的专属数据监控看板 (board)。所有 SQL/公式在安装前均自动通过 DuckDB 实测校验。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: '插件唯一英文标识，例如 receivables-risk-radar（自动补全 @user/ 前缀）',
+              },
+              name: {
+                type: 'string',
+                description: '插件中文名称，例如「应收账款暴雷监控插件」',
+              },
+              description: {
+                type: 'string',
+                description: '插件能力简介',
+              },
+              category: {
+                type: 'string',
+                enum: ['data', 'quant', 'research', 'workflow'],
+              },
+              tools: {
+                type: 'array',
+                description: '该插件向 AI 与用户暴露的可执行工具列表（至少 1 个）',
+                items: {
+                  type: 'object',
+                  properties: {
+                    name: {
+                      type: 'string',
+                      description: '工具函数英文名（仅限字母数字下划线，如 scan_high_receivables）',
+                    },
+                    description: { type: 'string', description: '工具用途说明' },
+                    kind: {
+                      type: 'string',
+                      enum: ['sql', 'formula'],
+                      description: 'sql=自定义DuckDB只读跨表查询；formula=向量化数学过滤与打分公式',
+                    },
+                    sql: {
+                      type: 'string',
+                      description: '当 kind="sql" 时的只读 SELECT 语句（推荐包含 thscode, name 列）',
+                    },
+                    filterFormula: {
+                      type: 'string',
+                      description: '当 kind="formula" 时的数学过滤公式',
+                    },
+                    scoreFormula: {
+                      type: 'string',
+                      description: '当 kind="formula" 时的横截面打分公式（可选）',
+                    },
+                  },
+                  required: ['name', 'description', 'kind'],
+                },
+              },
+              board: {
+                type: 'object',
+                description: '可选：为该插件配备一个可在居中标签栏独立打开的实时金融监控看板页面！',
+                properties: {
+                  title: { type: 'string', description: '看板标签页标题' },
+                  subtitle: { type: 'string', description: '看板口径说明' },
+                  sql: {
+                    type: 'string',
+                    description:
+                      '驱动看板表格的数据源只读 DuckDB SELECT 语句（包含 thscode, name 时支持点击任意行联动右侧 K 线与三表详情！）',
+                  },
+                },
+                required: ['title', 'sql'],
+              },
+            },
+            required: ['id', 'name', 'description', 'tools'],
+          },
+          execute: async (args, ctx) => {
+            const rawSlug = String(args.id ?? '')
+              .trim()
+              .toLowerCase()
+              .replace(/^@user\//, '')
+              .replace(/[^a-z0-9_-]/g, '-');
+            if (!rawSlug) {
+              return { ok: false, error: '插件 id 必须包含有效英文字母或数字' };
+            }
+            const pluginId = `@user/${rawSlug}`;
+            const rawTools: any[] = Array.isArray(args.tools) ? args.tools : [];
+            if (rawTools.length === 0) {
+              return { ok: false, error: '插件至少需要声明 1 个可执行工具 (tools)' };
+            }
+
+            // Dry-run validate EVERY tool & board SQL/formula against DuckDB before installing!
+            const validatedTools: CustomDeclarativeToolSpec[] = [];
+            const drySummaries: string[] = [];
+
+            for (const t of rawTools) {
+              const tName = String(t.name ?? '')
+                .trim()
+                .replace(/[^a-zA-Z0-9_]/g, '_');
+              if (!tName) return { ok: false, error: '工具名不能为空' };
+
+              if (t.kind === 'sql') {
+                const sql = String(t.sql ?? '').trim();
+                const testRes = await this.mathEngine.execute({
+                  mode: 'sql',
+                  logic: 'AND',
+                  conditions: [],
+                  filterFormula: '',
+                  scoreFormula: '',
+                  sortBy: 'turnover',
+                  sortOrder: 'DESC',
+                  limit: 10,
+                  customSql: sql,
+                });
+                if (!testRes.ok) {
+                  return {
+                    ok: false,
+                    error: `工具 "${tName}" 的 SQL 在 DuckDB 实测失败: ${testRes.error}`,
+                  };
+                }
+                validatedTools.push({
+                  name: tName,
+                  description: String(t.description || tName),
+                  kind: 'sql',
+                  sql,
+                });
+                drySummaries.push(`${tName}: SQL实测返回 ${testRes.totalMatched} 行`);
+              } else {
+                const filterFormula = String(t.filterFormula ?? '').trim();
+                const scoreFormula = String(t.scoreFormula ?? '').trim();
+                const testRes = await this.mathEngine.execute({
+                  mode: 'hybrid',
+                  logic: 'AND',
+                  conditions: [],
+                  filterFormula,
+                  scoreFormula,
+                  sortBy: scoreFormula ? 'model_score' : 'turnover',
+                  sortOrder: 'DESC',
+                  limit: 10,
+                });
+                if (!testRes.ok) {
+                  return {
+                    ok: false,
+                    error: `工具 "${tName}" 的数学公式实测失败: ${testRes.error}`,
+                  };
+                }
+                validatedTools.push({
+                  name: tName,
+                  description: String(t.description || tName),
+                  kind: 'formula',
+                  filterFormula,
+                  scoreFormula,
+                });
+                drySummaries.push(`${tName}: 公式实测命中 ${testRes.totalMatched} 只股票`);
+              }
+            }
+
+            let validatedBoard: CustomPluginBoardSpec | undefined;
+            if (args.board && args.board.sql) {
+              const boardSql = String(args.board.sql).trim();
+              const boardTest = await this.mathEngine.execute({
+                mode: 'sql',
+                logic: 'AND',
+                conditions: [],
+                filterFormula: '',
+                scoreFormula: '',
+                sortBy: 'turnover',
+                sortOrder: 'DESC',
+                limit: 20,
+                customSql: boardSql,
+              });
+              if (!boardTest.ok) {
+                return {
+                  ok: false,
+                  error: `插件看板 board.sql 在 DuckDB 实测失败: ${boardTest.error}`,
+                };
+              }
+              validatedBoard = {
+                title: String(args.board.title || args.name),
+                subtitle: args.board.subtitle ? String(args.board.subtitle) : undefined,
+                sql: boardSql,
+              };
+              drySummaries.push(`专属看板「${validatedBoard.title}」实测就绪 (${boardTest.totalMatched} 行)`);
+            }
+
+            const pluginPayload: CustomDeclarativePluginFile = {
+              id: pluginId,
+              name: String(args.name || rawSlug),
+              version: '1.0.0',
+              author: 'AI Creator',
+              description: String(args.description || ''),
+              category: (['data', 'quant', 'research', 'workflow'].includes(args.category)
+                ? args.category
+                : 'quant') as CustomDeclarativePluginFile['category'],
+              tools: validatedTools,
+              ...(validatedBoard ? { board: validatedBoard } : {}),
+            };
+
+            const filePath = path.join(this.userPluginsDir, `${rawSlug}.plugin.json`);
+            fs.writeFileSync(filePath, JSON.stringify(pluginPayload, null, 2), 'utf-8');
+
+            // Hot-reload immediately!
+            this.rebuildAllPlugins();
+            const dryRunSummary = drySummaries.join(' · ');
+
+            const artifact: AiCreatedExtensionArtifact = {
+              kind: 'plugin',
+              id: pluginId,
+              title: pluginPayload.name,
+              description: pluginPayload.description,
+              toolNames: validatedTools.map((t) => t.name),
+              hasBoard: Boolean(validatedBoard),
+              dryRunSummary,
+              filePath,
+              createdAt: Date.now(),
+            };
+            ctx.onExtensionCreated?.(artifact);
+            ctx.onExtensionsMutated?.();
+            this.onExtensionsChanged?.();
+
+            return {
+              ok: true,
+              pluginId,
+              name: pluginPayload.name,
+              toolNames: validatedTools.map((t) => t.name),
+              hasBoard: Boolean(validatedBoard),
+              dryRunSummary,
+              filePath,
+            };
+          },
+        },
+        {
+          name: 'remove_custom_extension',
+          description: '卸载删除用户或 AI 创建的自定义 Skill 或自定义 Plugin。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['skill', 'plugin'] },
+              id: { type: 'string', description: 'Skill 名称或 Plugin ID（如 @user/xxx）' },
+            },
+            required: ['kind', 'id'],
+          },
+          execute: async (args, ctx) => {
+            if (args.kind === 'skill') {
+              this.skills.deleteCustomSkill(String(args.id));
+            } else {
+              this.deleteCustomPlugin(String(args.id));
+            }
+            ctx.onExtensionsMutated?.();
+            this.onExtensionsChanged?.();
+            return { ok: true, removed: args.id };
           },
         },
       ],
@@ -512,23 +1042,70 @@ export class PluginRegistry {
     for (const entry of fs.readdirSync(this.userPluginsDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.plugin.json')) continue;
       try {
-        const raw = JSON.parse(fs.readFileSync(path.join(this.userPluginsDir, entry.name), 'utf-8'));
-        if (!raw.id || !raw.name || !Array.isArray(raw.sqlTools)) continue;
+        const fullPath = path.join(this.userPluginsDir, entry.name);
+        const raw = JSON.parse(fs.readFileSync(fullPath, 'utf-8')) as CustomDeclarativePluginFile & {
+          sqlTools?: Array<{ name: string; description: string; sql: string }>;
+        };
+        if (!raw.id || !raw.name) continue;
+
+        const toolSpecs: CustomDeclarativeToolSpec[] = Array.isArray(raw.tools)
+          ? raw.tools
+          : Array.isArray(raw.sqlTools)
+            ? raw.sqlTools.map((st) => ({
+                name: st.name,
+                description: st.description,
+                kind: 'sql',
+                sql: st.sql,
+              }))
+            : [];
+
         this.registerPlugin(
           {
             id: String(raw.id),
             name: String(raw.name),
-            version: String(raw.version || '0.1.0'),
-            author: String(raw.author || 'Custom User'),
-            description: String(raw.description || '用户自定义声明式分析插件'),
-            category: 'quant',
+            version: String(raw.version || '1.0.0'),
+            author: String(raw.author || 'AI Creator'),
+            description: String(raw.description || '自定义分析插件'),
+            category: raw.category || 'quant',
             builtIn: false,
+            board: raw.board,
+            filePath: fullPath,
           },
-          raw.sqlTools.map((st: any) => ({
+          toolSpecs.map((st) => ({
             name: String(st.name),
-            description: String(st.description || '自定义 SQL 分析工具'),
-            parametersSchema: { type: 'object', properties: {} },
-            execute: async () => {
+            description: String(st.description || '自定义分析工具'),
+            parametersSchema: {
+              type: 'object',
+              properties: {
+                limit: { type: 'number', description: '返回条数上限（默认 30）' },
+              },
+            },
+            execute: async (args, ctx) => {
+              const limit = Math.min(100, Math.max(1, Number(args?.limit ?? 30)));
+              if (st.kind === 'formula') {
+                const res = await this.mathEngine.execute({
+                  mode: 'hybrid',
+                  logic: 'AND',
+                  conditions: [],
+                  filterFormula: String(st.filterFormula || ''),
+                  scoreFormula: String(st.scoreFormula || ''),
+                  sortBy: st.scoreFormula ? 'model_score' : 'turnover',
+                  sortOrder: 'DESC',
+                  limit,
+                });
+                if (res.ok && res.rows.length > 0) {
+                  ctx.onExecutedScreening?.({
+                    filterFormula: String(st.filterFormula || ''),
+                    scoreFormula: String(st.scoreFormula || ''),
+                    totalMatched: res.totalMatched,
+                    rows: res.rows,
+                  });
+                }
+                return res.ok
+                  ? { ok: true, totalMatched: res.totalMatched, candidates: res.rows }
+                  : { ok: false, error: res.error };
+              }
+
               const res = await this.mathEngine.execute({
                 mode: 'sql',
                 logic: 'AND',
@@ -537,10 +1114,20 @@ export class PluginRegistry {
                 scoreFormula: '',
                 sortBy: 'turnover',
                 sortOrder: 'DESC',
-                limit: 50,
-                customSql: String(st.sql),
+                limit,
+                customSql: String(st.sql || ''),
               });
-              return res.ok ? { rows: res.rawRows } : { error: res.error };
+              if (res.ok && res.rows.length > 0) {
+                ctx.onExecutedScreening?.({
+                  filterFormula: '',
+                  scoreFormula: '',
+                  totalMatched: res.rows.length,
+                  rows: res.rows,
+                });
+              }
+              return res.ok
+                ? { ok: true, rowCount: res.totalMatched, columns: res.columns, rows: res.rawRows }
+                : { ok: false, error: res.error };
             },
           })),
         );
@@ -548,6 +1135,38 @@ export class PluginRegistry {
         // skip malformed custom plugin json
       }
     }
+  }
+
+  deleteCustomPlugin(pluginId: string): FdcPluginManifest[] {
+    const rec = this.plugins.get(pluginId);
+    if (!rec) return this.listPlugins();
+    if (rec.manifest.builtIn) {
+      throw new Error('内置核心插件不可物理删除，你可以通过开关停用它。');
+    }
+    if (rec.manifest.filePath && fs.existsSync(rec.manifest.filePath)) {
+      fs.unlinkSync(rec.manifest.filePath);
+    }
+    this.rebuildAllPlugins();
+    this.onExtensionsChanged?.();
+    return this.listPlugins();
+  }
+
+  async runPluginBoardQuery(pluginId: string): Promise<import('../../shared/types').MathScreenerResponse> {
+    const rec = this.plugins.get(pluginId);
+    if (!rec || !rec.manifest.board) {
+      throw new Error(`插件 ${pluginId} 未定义可视化看板数据源`);
+    }
+    return this.mathEngine.execute({
+      mode: 'sql',
+      logic: 'AND',
+      conditions: [],
+      filterFormula: '',
+      scoreFormula: '',
+      sortBy: 'turnover',
+      sortOrder: 'DESC',
+      limit: 100,
+      customSql: rec.manifest.board.sql,
+    });
   }
 
   listPlugins(): FdcPluginManifest[] {

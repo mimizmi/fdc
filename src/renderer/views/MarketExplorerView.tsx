@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   Sparkles,
   CheckCircle2,
+  X,
 } from 'lucide-react';
 import type { DbCoverageStats, StockFactorRow, ThsPoolSummary } from '../../shared/types';
 import {
@@ -27,6 +28,8 @@ interface Props {
   onRefreshGlobalStats: () => Promise<void>;
   onNavigateTab: (tab: 'screener' | 'accounts') => void;
   refreshTrigger: number;
+  initialFilterCodes?: string[] | null;
+  initialFilterLabel?: string | null;
 }
 
 type LensMode = 'overview' | 'valuation' | 'momentum' | 'cashflow';
@@ -39,12 +42,17 @@ export const MarketExplorerView: React.FC<Props> = ({
   onRefreshGlobalStats,
   onNavigateTab,
   refreshTrigger,
+  initialFilterCodes = null,
+  initialFilterLabel = null,
 }) => {
   const [rows, setRows] = useState<StockFactorRow[]>([]);
   const [totalMatched, setTotalMatched] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyWatchlist, setOnlyWatchlist] = useState(false);
   const [exchange, setExchange] = useState<string>('');
+  const [activeFilterCodes, setActiveFilterCodes] = useState<string[] | null>(
+    initialFilterCodes && initialFilterCodes.length > 0 ? initialFilterCodes : null,
+  );
   const [lens, setLens] = useState<LensMode>('overview');
   const [sortBy, setSortBy] = useState<string>('turnover');
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
@@ -66,6 +74,8 @@ export const MarketExplorerView: React.FC<Props> = ({
         onlyWatchlist,
         exchangeFilter: exchange || undefined,
         searchQuery: searchQuery || undefined,
+        thscodes:
+          activeFilterCodes && activeFilterCodes.length > 0 ? activeFilterCodes : undefined,
       });
       if (res.ok) {
         setRows(res.rows);
@@ -74,7 +84,7 @@ export const MarketExplorerView: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [sortBy, sortOrder, onlyWatchlist, exchange, searchQuery]);
+  }, [sortBy, sortOrder, onlyWatchlist, exchange, searchQuery, activeFilterCodes]);
 
   useEffect(() => {
     loadRows();
@@ -258,6 +268,22 @@ export const MarketExplorerView: React.FC<Props> = ({
             <Star size={13} className={onlyWatchlist ? 'fill-amber-400 text-amber-400' : ''} />
             <span>仅看自选股</span>
           </button>
+
+          {activeFilterCodes && activeFilterCodes.length > 0 && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
+              <Sparkles size={12} />
+              <span className="max-w-[220px] truncate">
+                AI/选股池聚焦：{initialFilterLabel || '精选标的'} ({activeFilterCodes.length})
+              </span>
+              <button
+                onClick={() => setActiveFilterCodes(null)}
+                className="p-0.5 rounded hover:bg-emerald-500/20 cursor-pointer"
+                title="清除选股池过滤，恢复查看全市场"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] p-0.5 text-xs">
             {[
