@@ -7,4 +7,8 @@ export { ThsAccountPool } from './ths/account-pool';
 export { ThsSyncService } from './ths/sync-service';
 export { SkillRegistry } from './harness/skill-registry';
 export { PluginRegistry } from './harness/plugin-registry';
+export { DeepSeekOfficialAccountService } from './harness/deepseek-account';
+export { LlmProviderRegistry, DSH_PROVIDER_CATALOG } from './harness/llm-providers';
 export { DeepSeekAgentService } from './harness/deepseek-agent';
+export { WorkspaceSessionManager } from './workspace/workspace-manager';
+export { AutomationSchedulerService } from './automation/automation-scheduler';

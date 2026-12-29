@@ -93,7 +93,6 @@ export interface StockFactorRow {
   industry: string | null;
   list_date: string | null;
   in_watchlist: boolean;
-  // Price & Technicals
   last_price: number | null;
   price_change: number | null;
   price_change_ratio_pct: number | null;
@@ -114,13 +113,11 @@ export interface StockFactorRow {
   volatility_20d: number | null;
   vol_ratio_5d: number | null;
   high_52w_pct: number | null;
-  // Valuations
   pe_ttm: number | null;
   pe_mrq: number | null;
   pb_mrq: number | null;
   ps_ttm: number | null;
   pcf_ttm: number | null;
-  // Financial Indicators & Core Fundamentals
   latest_report: string | null;
   roe: number | null;
   deduct_roe: number | null;
@@ -140,7 +137,6 @@ export interface StockFactorRow {
   ocf_yoy: number | null;
   net_profit_cash_content: number | null;
   ocf_to_revenue: number | null;
-  // Raw statement totals (CNY)
   operating_income: number | null;
   parent_holder_net_profit: number | null;
   research_and_development_expenses: number | null;
@@ -149,7 +145,6 @@ export interface StockFactorRow {
   assets_total: number | null;
   holder_equity_total: number | null;
   basic_eps: number | null;
-  // Computed model score when screened
   model_score?: number | null;
 }
 
@@ -244,8 +239,8 @@ export interface VisualCondition {
   operator: ComparisonOperator;
   valueType: 'number' | 'field';
   value: number;
-  value2?: number; // for 'between'
-  compareField?: string; // when valueType === 'field'
+  value2?: number;
+  compareField?: string;
 }
 
 export interface MathScreenerRequest {
@@ -260,6 +255,7 @@ export interface MathScreenerRequest {
   onlyWatchlist?: boolean;
   exchangeFilter?: string;
   searchQuery?: string;
+  thscodes?: string[];
   customSql?: string;
 }
 
@@ -298,6 +294,12 @@ export interface PluginToolManifest {
   parametersSchema: Record<string, unknown>;
 }
 
+export interface CustomPluginBoardSpec {
+  title: string;
+  subtitle?: string;
+  sql: string;
+}
+
 export interface FdcPluginManifest {
   id: string;
   name: string;
@@ -308,6 +310,8 @@ export interface FdcPluginManifest {
   enabled: boolean;
   builtIn: boolean;
   tools: PluginToolManifest[];
+  board?: CustomPluginBoardSpec;
+  filePath?: string;
 }
 
 export interface FdcSkillSummary {
@@ -341,8 +345,31 @@ export interface AiScreeningDeliverable {
   methodology: string;
   skillUsed?: string;
   generatedFormula?: string;
+  scoreFormula?: string;
+  totalMatched?: number;
+  autoSynthesized?: boolean;
   picks: AiScreenedStockItem[];
   createdAt: number;
+}
+
+export interface AiCreatedExtensionArtifact {
+  kind: 'skill' | 'plugin';
+  id: string;
+  title: string;
+  description: string;
+  slashCommand?: string;
+  toolNames?: string[];
+  hasBoard?: boolean;
+  dryRunSummary?: string;
+  filePath: string;
+  createdAt: number;
+}
+
+export interface AiExecutedScreeningPayload {
+  filterFormula: string;
+  scoreFormula: string;
+  totalMatched: number;
+  rows: StockFactorRow[];
 }
 
 export interface AiToolCallTrace {
@@ -352,6 +379,7 @@ export interface AiToolCallTrace {
   argsPreview: string;
   status: 'running' | 'done' | 'error';
   resultSummary?: string;
+  rawPreviewJson?: string;
   durationMs?: number;
 }
 
@@ -361,12 +389,105 @@ export interface AiChatMessage {
   content: string;
   reasoning?: string;
   activeSkill?: string;
+  providerLabel?: string;
   toolTraces?: AiToolCallTrace[];
   deliverable?: AiScreeningDeliverable;
+  executedScreening?: AiExecutedScreeningPayload;
+  createdExtensions?: AiCreatedExtensionArtifact[];
   createdAt: number;
   error?: string;
 }
 
+// ==================== DeepSeek Official Account & Multi-Provider Models ====================
+
+export type DeepSeekAccountSignInPhase =
+  | 'idle'
+  | 'initializing'
+  | 'waiting-browser'
+  | 'exchanging'
+  | 'succeeded'
+  | 'cancelled'
+  | 'expired'
+  | 'failed';
+
+export interface DeepSeekWalletItem {
+  currency: 'CNY' | 'USD';
+  balance: string;
+}
+
+export interface DeepSeekAccountState {
+  signedIn: boolean;
+  phase: DeepSeekAccountSignInPhase;
+  attemptId?: string;
+  authorizeUrl?: string;
+  error?: string;
+  profile: {
+    id: string | null;
+    name: string | null;
+    contact: string | null;
+    avatarUrl: string | null;
+  } | null;
+  balance: {
+    normalWallets: DeepSeekWalletItem[];
+    bonusWallets: DeepSeekWalletItem[];
+  } | null;
+  links: {
+    accountUrl: string;
+    usageUrl: string;
+    topUpUrl: string;
+  };
+}
+
+export type LlmProtocolKind = 'openai' | 'anthropic' | 'deepseek-account';
+
+export interface CatalogProviderPreset {
+  id: string;
+  displayName: string;
+  protocol: 'openai' | 'anthropic';
+  defaultBaseURL: string;
+  envVars: string[];
+  envDetected: boolean;
+  detectedEnvName?: string;
+  defaultModels: string[];
+}
+
+export interface ConfiguredModelProvider {
+  id: string;
+  providerKey: string;
+  displayName: string;
+  kind: 'deepseek-account' | 'deepseek-official' | 'catalog' | 'custom';
+  protocol: LlmProtocolKind;
+  baseURL: string;
+  models: string[];
+  defaultModel: string;
+  hasKey: boolean;
+  usingEnvVar?: string;
+  maskedKey: string;
+  usable: boolean;
+  builtIn: boolean;
+}
+
+export interface SelectableModelOption {
+  routeId: string; // `${provider.id}::${modelId}`
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  usable: boolean;
+}
+
+export interface LlmRegistrySnapshot {
+  activeProviderId: string;
+  activeModel: string;
+  thinkingEnabled: boolean;
+  temperature: number;
+  maxTokens: number;
+  providers: ConfiguredModelProvider[];
+  catalogPresets: CatalogProviderPreset[];
+  selectableModels: SelectableModelOption[];
+  configFilePath: string;
+}
+
+// Legacy compatibility view
 export interface DeepSeekSettings {
   baseURL: string;
   model: string;
@@ -375,6 +496,65 @@ export interface DeepSeekSettings {
   thinkingEnabled: boolean;
   temperature: number;
   maxTokens: number;
+}
+
+// ==================== Workspaces (Folders) & Persistent Mounted Sessions ====================
+
+export interface WorkspaceFolder {
+  id: string;
+  name: string;
+  folderPath: string;
+  description?: string;
+  pinned?: boolean;
+  expanded: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceSessionSummary {
+  id: string;
+  workspaceId: string;
+  title: string;
+  pinned?: boolean;
+  archived?: boolean;
+  messageCount: number;
+  lastPreview: string;
+  focusStock: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceSessionDetail extends WorkspaceSessionSummary {
+  messages: AiChatMessage[];
+}
+
+// ==================== Automation / Scheduled Tasks ====================
+
+export type AutomationTriggerFreq = 'daily' | 'weekdays' | 'interval_hours' | 'manual';
+
+export type AutomationActionKind =
+  | 'sync_snapshots_and_math'
+  | 'sync_10d_parquet_and_math'
+  | 'run_ai_skill_to_workspace';
+
+export interface AutomationTaskRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  frequency: AutomationTriggerFreq;
+  timeOfDay: string; // e.g. "15:35" (Asia/Shanghai)
+  intervalHours?: number;
+  actionKind: AutomationActionKind;
+  mathModelId?: string;
+  skillCommand?: string;
+  prompt?: string;
+  targetWorkspaceId?: string;
+  autoAddWatchlist?: boolean;
+  lastRunAt: number | null;
+  lastRunStatus: 'idle' | 'running' | 'success' | 'error';
+  lastRunSummary: string | null;
+  nextRunAt: number | null;
+  createdAt: number;
 }
 
 export interface UpdaterState {

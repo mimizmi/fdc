@@ -490,6 +490,15 @@ export class MathScreenerEngine {
           `(thscode ILIKE '%${q}%' OR name ILIKE '%${q}%' OR COALESCE(industry, '') ILIKE '%${q}%')`,
         );
       }
+      if (req.thscodes && req.thscodes.length > 0) {
+        const safeCodes = req.thscodes
+          .map((c) => c.trim().toUpperCase())
+          .filter((c) => /^[0-9A-Z.]+$/.test(c))
+          .map((c) => `'${c}'`);
+        if (safeCodes.length > 0) {
+          baseFilters.push(`thscode IN (${safeCodes.join(', ')})`);
+        }
+      }
 
       const condClauses = (req.conditions ?? [])
         .map(compileVisualCondition)
