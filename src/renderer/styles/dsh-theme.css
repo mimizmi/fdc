@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+/*
+ * Authentic DeepSeek Harness (deepseek-ai/deepseek-harness) Design Tokens
+ * Adapted from packages/client/ui-theme/src/styles/design-platform.css
+ * & @hithink-tech/dsh-finance financial semantics.
+ */
+:root {
+  --dsw-bg-sidebar: rgb(245, 247, 250);
+  --dsw-bg-base: rgb(255, 255, 255);
+  --dsw-bg-layer-2: rgb(249, 250, 251);
+  --dsw-bg-layer-3: rgb(241, 243, 246);
+  --dsw-bg-elevated: rgb(255, 255, 255);
+  --dsw-bg-hover: rgba(15, 23, 42, 0.045);
+  --dsw-bg-active: rgb(237, 243, 254);
+
+  --dsw-border: rgba(15, 23, 42, 0.09);
+  --dsw-border-strong: rgba(15, 23, 42, 0.16);
+
+  --dsw-label-primary: #172333;
+  --dsw-label-secondary: #526071;
+  --dsw-label-tertiary: #8491a1;
+
+  --dsw-brand: rgb(65, 118, 230);
+  --dsw-brand-hover: rgb(49, 100, 212);
+  --dsw-brand-soft: rgb(237, 243, 254);
+  --dsw-brand-text: rgb(47, 94, 198);
+
+  /* A-Share Financial Semantics: Red Rise / Green Fall */
+  --fdc-rise: #cf2233;
+  --fdc-rise-soft: rgba(207, 34, 51, 0.1);
+  --fdc-fall: #137a4b;
+  --fdc-fall-soft: rgba(19, 122, 75, 0.1);
+  --fdc-warn: #d97706;
+  --fdc-warn-soft: rgba(217, 119, 6, 0.12);
+
+  --dsw-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.03);
+  --dsw-shadow-drawer: -8px 0 32px rgba(15, 23, 42, 0.1);
+  color-scheme: light;
+}
+
+body[data-ds-dark-theme="true"] {
+  --dsw-bg-sidebar: rgb(21, 21, 23);
+  --dsw-bg-base: rgb(27, 27, 28);
+  --dsw-bg-layer-2: rgb(34, 34, 36);
+  --dsw-bg-layer-3: rgb(43, 44, 47);
+  --dsw-bg-elevated: rgb(37, 38, 41);
+  --dsw-bg-hover: rgba(255, 255, 255, 0.055);
+  --dsw-bg-active: rgba(86, 134, 254, 0.15);
+
+  --dsw-border: rgba(255, 255, 255, 0.085);
+  --dsw-border-strong: rgba(255, 255, 255, 0.16);
+
+  --dsw-label-primary: #e8edf5;
+  --dsw-label-secondary: #a5b0c0;
+  --dsw-label-tertiary: #6e7787;
+
+  --dsw-brand: rgb(86, 134, 254);
+  --dsw-brand-hover: rgb(112, 154, 255);
+  --dsw-brand-soft: rgba(86, 134, 254, 0.15);
+  --dsw-brand-text: rgb(134, 174, 255);
+
+  --fdc-rise: #ff6e76;
+  --fdc-rise-soft: rgba(255, 110, 118, 0.14);
+  --fdc-fall: #52d88a;
+  --fdc-fall-soft: rgba(82, 216, 138, 0.14);
+  --fdc-warn: #f59e0b;
+  --fdc-warn-soft: rgba(245, 158, 11, 0.15);
+
+  --dsw-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.24);
+  --dsw-shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--dsw-bg-base);
+  color: var(--dsw-label-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "HarmonyOS Sans SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* DSH Thin Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--dsw-border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--dsw-label-tertiary);
+}
+
+/* Reusable DSH Component Primitives */
+.dsh-card {
+  background: var(--dsw-bg-layer-2);
+  border: 1px solid var(--dsw-border);
+  border-radius: 12px;
+  box-shadow: var(--dsw-shadow-card);
+}
+
+.dsh-surface {
+  background: var(--dsw-bg-base);
+  border: 1px solid var(--dsw-border);
+  border-radius: 12px;
+}
+
+.dsh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-elevated);
+  color: var(--dsw-label-primary);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  white-space: nowrap;
+}
+
+.dsh-btn:hover:not(:disabled) {
+  background: var(--dsw-bg-hover);
+  border-color: var(--dsw-border-strong);
+}
+
+.dsh-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dsh-btn-primary {
+  background: var(--dsw-brand);
+  border-color: var(--dsw-brand);
+  color: #ffffff;
+}
+
+.dsh-btn-primary:hover:not(:disabled) {
+  background: var(--dsw-brand-hover);
+  border-color: var(--dsw-brand-hover);
+}
+
+.dsh-btn-soft {
+  background: var(--dsw-brand-soft);
+  border-color: transparent;
+  color: var(--dsw-brand-text);
+}
+
+.dsh-btn-soft:hover:not(:disabled) {
+  border-color: var(--dsw-brand);
+}
+
+.dsh-input {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-border);
+  background: var(--dsw-bg-base);
+  color: var(--dsw-label-primary);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.dsh-input:focus {
+  border-color: var(--dsw-brand);
+}
+
+.dsh-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.text-rise {
+  color: var(--fdc-rise);
+}
+.bg-rise-soft {
+  background: var(--fdc-rise-soft);
+  color: var(--fdc-rise);
+}
+.text-fall {
+  color: var(--fdc-fall);
+}
+.bg-fall-soft {
+  background: var(--fdc-fall-soft);
+  color: var(--fdc-fall);
+}

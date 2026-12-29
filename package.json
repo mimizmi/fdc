@@ -1,0 +1,87 @@
+{
+  "name": "fdc-desktop",
+  "productName": "FDC 扶摇金融决策台",
+  "version": "0.1.0",
+  "description": "FDC (Financial Decision Console) — 同花顺多账号并发采集 + 双模（无AI数学模型 & DeepSeek Harness 插件/Skills）股票研究与筛选工作台",
+  "author": "mimizmi",
+  "license": "MIT",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev:renderer": "vite --port 5178",
+    "build:renderer": "vite build",
+    "build:electron": "tsup",
+    "build": "pnpm build:renderer && pnpm build:electron",
+    "typecheck": "tsc --noEmit",
+    "start": "pnpm build && electron .",
+    "test:headless": "pnpm build:electron && node scripts/verify-engine.mjs",
+    "pack:dir": "pnpm build && electron-builder --win dir",
+    "pack:win": "pnpm build && electron-builder --win nsis dir"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "latest",
+    "electron-updater": "^6.8.3",
+    "lightweight-charts": "^5.0.0",
+    "lucide-react": "^0.479.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^34.5.8",
+    "electron-builder": "^25.1.8",
+    "tailwindcss": "^4.0.9",
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron"
+    ]
+  },
+  "build": {
+    "appId": "com.mimizmi.fdc",
+    "productName": "FDC",
+    "copyright": "Copyright © 2026 mimizmi",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/@duckdb/**"
+    ],
+    "directories": {
+      "output": "dist-release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "skills/**/*",
+      "package.json"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "mimizmi",
+        "repo": "fdc",
+        "releaseType": "release"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "dir"
+      ],
+      "artifactName": "FDC-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "FDC 扶摇金融决策台"
+    }
+  }
+}

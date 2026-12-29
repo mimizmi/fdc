@@ -1,0 +1,73 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: true
+        type: string
+      notes:
+        description: 'Release notes'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile=false
+
+      - name: Build Renderer & Electron Host
+        run: pnpm build
+
+      - name: Package Windows NSIS Installer & latest.yml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win nsis --publish never
+
+      - name: Publish GitHub Release Assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $ver = if ("${{ inputs.version }}") { "${{ inputs.version }}".TrimStart('v','V') } else { $pkgVer }
+          $tag = "v$ver"
+          $notes = if ("${{ inputs.notes }}") { "${{ inputs.notes }}" } else { "FDC 扶摇金融决策台 $tag 正式版（支持客户端内一键检测与增量自动更新）。" }
+
+          $assets = Get-ChildItem -Path "dist-release" -File | Where-Object {
+            $_.Name -match '\.exe$' -or $_.Name -match '\.blockmap$' -or $_.Name -eq 'latest.yml'
+          } | Select-Object -ExpandProperty FullName
+
+          if (-not $assets) {
+            throw "No release installer artifacts found in dist-release/"
+          }
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "FDC $tag" --notes $notes
+          }

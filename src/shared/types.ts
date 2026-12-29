@@ -1,0 +1,397 @@
+// Shared contracts between Electron Host (Main) and DSH-styled React Client (Renderer)
+
+export type ThsAccountStatus =
+  | 'healthy'
+  | 'rate_limited'
+  | 'daily_limited'
+  | 'invalid'
+  | 'unchecked'
+  | 'disabled';
+
+export interface ThsAccountView {
+  id: string;
+  label: string;
+  accountHint: string;
+  maskedKey: string;
+  partitionId: string;
+  enabled: boolean;
+  qpsLimit: number;
+  concurrencyLimit: number;
+  inFlight: number;
+  status: ThsAccountStatus;
+  cooldownUntil: number | null;
+  dailyExhaustedDate: string | null;
+  todayRequests: number;
+  totalRequests: number;
+  successCount: number;
+  rateLimitHits: number;
+  avgLatencyMs: number | null;
+  lastCheckedAt: number | null;
+  lastError: string | null;
+  createdAt: number;
+}
+
+export interface ThsPoolSummary {
+  totalAccounts: number;
+  enabledAccounts: number;
+  healthyAccounts: number;
+  rateLimitedAccounts: number;
+  dailyLimitedAccounts: number;
+  aggregateQpsCapacity: number;
+  activeInFlight: number;
+  todayTotalRequests: number;
+  totalFailovers: number;
+}
+
+export type SyncTaskKind =
+  | 'universe'
+  | 'snapshots'
+  | 'market_dump_10d'
+  | 'market_dump_full'
+  | 'adjustment_factors'
+  | 'financials_batch'
+  | 'single_stock_deep';
+
+export interface SyncProgressEvent {
+  jobId: string;
+  kind: SyncTaskKind;
+  title: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  completedUnits: number;
+  totalUnits: number;
+  percent: number;
+  activeWorkers: number;
+  requestsPerSec: number;
+  message: string;
+  logs: string[];
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface DbCoverageStats {
+  dbPath: string;
+  isDemoData: boolean;
+  tickerCount: number;
+  quoteCount: number;
+  latestQuoteTimeMs: number | null;
+  dailyBarCount: number;
+  dailyBarStocks: number;
+  latestBarDateMs: number | null;
+  valuationCount: number;
+  incomeCount: number;
+  balanceCount: number;
+  cashflowCount: number;
+  indicatorStockCount: number;
+  watchlistCount: number;
+}
+
+export interface StockFactorRow {
+  thscode: string;
+  ticker: string;
+  name: string;
+  exchange: string | null;
+  industry: string | null;
+  list_date: string | null;
+  in_watchlist: boolean;
+  // Price & Technicals
+  last_price: number | null;
+  price_change: number | null;
+  price_change_ratio_pct: number | null;
+  open_price: number | null;
+  high_price: number | null;
+  low_price: number | null;
+  prev_price: number | null;
+  volume: number | null;
+  turnover: number | null;
+  ma5: number | null;
+  ma10: number | null;
+  ma20: number | null;
+  ma60: number | null;
+  ma20_bias_pct: number | null;
+  ret_5d: number | null;
+  ret_20d: number | null;
+  ret_60d: number | null;
+  volatility_20d: number | null;
+  vol_ratio_5d: number | null;
+  high_52w_pct: number | null;
+  // Valuations
+  pe_ttm: number | null;
+  pe_mrq: number | null;
+  pb_mrq: number | null;
+  ps_ttm: number | null;
+  pcf_ttm: number | null;
+  // Financial Indicators & Core Fundamentals
+  latest_report: string | null;
+  roe: number | null;
+  deduct_roe: number | null;
+  roa: number | null;
+  gross_margin: number | null;
+  net_margin: number | null;
+  revenue_yoy: number | null;
+  net_profit_yoy: number | null;
+  operating_profit_yoy: number | null;
+  assets_growth_yoy: number | null;
+  debt_to_assets: number | null;
+  current_ratio: number | null;
+  quick_ratio: number | null;
+  cash_ratio: number | null;
+  asset_turnover: number | null;
+  inventory_turnover: number | null;
+  ocf_yoy: number | null;
+  net_profit_cash_content: number | null;
+  ocf_to_revenue: number | null;
+  // Raw statement totals (CNY)
+  operating_income: number | null;
+  parent_holder_net_profit: number | null;
+  research_and_development_expenses: number | null;
+  rd_ratio_pct: number | null;
+  act_cash_flow_net: number | null;
+  assets_total: number | null;
+  holder_equity_total: number | null;
+  basic_eps: number | null;
+  // Computed model score when screened
+  model_score?: number | null;
+}
+
+export interface KlineBar {
+  date_ms: number;
+  open_price: number;
+  high_price: number;
+  low_price: number;
+  close_price: number;
+  volume: number;
+  turnover: number;
+}
+
+export interface FinancialIndicatorItem {
+  ability: 'growth' | 'profitability' | 'solvency' | 'operation' | 'cash-flow';
+  index_id: string;
+  label: string;
+  unit: '%' | '倍' | '次' | '';
+  value: number | null;
+  raw_value: string | null;
+}
+
+export interface IncomeStatementRow {
+  fiscal_year: number;
+  fiscal_period: string;
+  period_end_ms: number;
+  operating_income: number | null;
+  operating_costs: number | null;
+  sales_fee: number | null;
+  manage_fee: number | null;
+  research_and_development_expenses: number | null;
+  operating_profit: number | null;
+  profit_total: number | null;
+  net_profit: number | null;
+  parent_holder_net_profit: number | null;
+  basic_eps: number | null;
+}
+
+export interface BalanceSheetRow {
+  fiscal_year: number;
+  fiscal_period: string;
+  period_end_ms: number;
+  assets_total: number | null;
+  total_current_assets: number | null;
+  non_current_nets_total: number | null;
+  cash: number | null;
+  accounts_receivable: number | null;
+  total_debt: number | null;
+  holder_equity_total: number | null;
+}
+
+export interface CashFlowRow {
+  fiscal_year: number;
+  fiscal_period: string;
+  period_end_ms: number;
+  act_cash_flow_net: number | null;
+  invest_cash_flow_net: number | null;
+  financing_cash_flow_net: number | null;
+  pay_fixed_assets_etc_cash: number | null;
+  pay_dividends_profits_interest_cash: number | null;
+  cash_equivalents_net_addition: number | null;
+}
+
+export interface StockDetailBundle {
+  overview: StockFactorRow | null;
+  klines: KlineBar[];
+  indicators: {
+    report: string | null;
+    items: FinancialIndicatorItem[];
+  };
+  incomeStatements: IncomeStatementRow[];
+  balanceSheets: BalanceSheetRow[];
+  cashFlows: CashFlowRow[];
+}
+
+// ==================== Math Model Screener ====================
+
+export type ComparisonOperator =
+  | '>'
+  | '>='
+  | '<'
+  | '<='
+  | '=='
+  | '!='
+  | 'between'
+  | 'is_not_null';
+
+export interface VisualCondition {
+  id: string;
+  enabled: boolean;
+  field: string;
+  operator: ComparisonOperator;
+  valueType: 'number' | 'field';
+  value: number;
+  value2?: number; // for 'between'
+  compareField?: string; // when valueType === 'field'
+}
+
+export interface MathScreenerRequest {
+  mode: 'hybrid' | 'sql';
+  logic: 'AND' | 'OR';
+  conditions: VisualCondition[];
+  filterFormula: string;
+  scoreFormula: string;
+  sortBy: string;
+  sortOrder: 'DESC' | 'ASC';
+  limit: number;
+  onlyWatchlist?: boolean;
+  exchangeFilter?: string;
+  searchQuery?: string;
+  customSql?: string;
+}
+
+export interface SavedMathModel {
+  id: string;
+  name: string;
+  description: string;
+  category: 'value' | 'growth' | 'momentum' | 'quality' | 'custom';
+  builtIn?: boolean;
+  request: MathScreenerRequest;
+  updatedAt: number;
+}
+
+export interface MathScreenerResponse {
+  ok: boolean;
+  elapsedMs: number;
+  compiledSql: string;
+  totalMatched: number;
+  rows: StockFactorRow[];
+  columns?: string[];
+  rawRows?: Record<string, unknown>[];
+  summary: {
+    avgChangePct: number | null;
+    medianPe: number | null;
+    medianRoe: number | null;
+    avgRet20d: number | null;
+  };
+  error?: string;
+}
+
+// ==================== DeepSeek Harness Plugins & Skills ====================
+
+export interface PluginToolManifest {
+  name: string;
+  description: string;
+  parametersSchema: Record<string, unknown>;
+}
+
+export interface FdcPluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  category: 'data' | 'quant' | 'research' | 'workflow';
+  enabled: boolean;
+  builtIn: boolean;
+  tools: PluginToolManifest[];
+}
+
+export interface FdcSkillSummary {
+  name: string;
+  title: string;
+  description: string;
+  tags: string[];
+  slashCommand: string;
+  builtIn: boolean;
+  enabled: boolean;
+  filePath: string;
+}
+
+export interface FdcSkillDetail extends FdcSkillSummary {
+  markdownBody: string;
+  rawContent: string;
+}
+
+export interface AiScreenedStockItem {
+  thscode: string;
+  name: string;
+  tag: string;
+  conviction: 'high' | 'medium' | 'watch';
+  thesis: string;
+  riskNote: string;
+  metricsSnapshot?: Record<string, number | string | null>;
+}
+
+export interface AiScreeningDeliverable {
+  title: string;
+  methodology: string;
+  skillUsed?: string;
+  generatedFormula?: string;
+  picks: AiScreenedStockItem[];
+  createdAt: number;
+}
+
+export interface AiToolCallTrace {
+  id: string;
+  pluginId: string;
+  toolName: string;
+  argsPreview: string;
+  status: 'running' | 'done' | 'error';
+  resultSummary?: string;
+  durationMs?: number;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  activeSkill?: string;
+  toolTraces?: AiToolCallTrace[];
+  deliverable?: AiScreeningDeliverable;
+  createdAt: number;
+  error?: string;
+}
+
+export interface DeepSeekSettings {
+  baseURL: string;
+  model: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  thinkingEnabled: boolean;
+  temperature: number;
+  maxTokens: number;
+}
+
+export interface UpdaterState {
+  currentVersion: string;
+  repoUrl: string;
+  status:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'downloading'
+    | 'downloaded'
+    | 'error';
+  latestVersion?: string;
+  releaseNotes?: string;
+  releaseDate?: string;
+  downloadPercent?: number;
+  bytesPerSecond?: number;
+  message?: string;
+}
