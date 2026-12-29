@@ -138,40 +138,40 @@ export const MarketExplorerView: React.FC<Props> = ({
   return (
     <div className="h-full flex flex-col overflow-hidden p-5 gap-4">
       {/* Top KPI & Quick Actions Strip */}
-      <div className="grid grid-cols-12 gap-3 shrink-0">
-        <div className="col-span-8 grid grid-cols-4 gap-3 tabular-nums">
+      <div className="flex flex-wrap items-stretch gap-3 shrink-0">
+        <div className="flex-1 min-w-[420px] grid grid-cols-2 2xl:grid-cols-4 gap-2.5 tabular-nums">
           <div className="dsh-card px-3.5 py-2.5">
-            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)] flex items-center justify-between">
-              <span>本地数仓标的</span>
+            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)] flex items-center justify-between gap-1.5">
+              <span className="truncate">本地数仓标的</span>
               {dbStats?.isDemoData && (
-                <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-500">
-                  演示样本库
+                <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 whitespace-nowrap shrink-0">
+                  演示样本
                 </span>
               )}
             </div>
             <div className="text-lg font-bold mt-0.5">{dbStats?.tickerCount?.toLocaleString() ?? 0}</div>
-            <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+            <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
               自选股 {dbStats?.watchlistCount ?? 0} 只
             </div>
           </div>
 
           <div className="dsh-card px-3.5 py-2.5">
-            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)]">本地日 K 线储备</div>
+            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)] truncate">本地日 K 线储备</div>
             <div className="text-lg font-bold mt-0.5">
               {dbStats?.dailyBarCount?.toLocaleString() ?? 0}
             </div>
-            <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+            <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
               覆盖 {dbStats?.dailyBarStocks ?? 0} 只股票
             </div>
           </div>
 
           <div className="dsh-card px-3.5 py-2.5">
-            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)]">财务三表与指标</div>
+            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)] truncate">财务三表与指标</div>
             <div className="text-lg font-bold mt-0.5">
               {dbStats?.indicatorStockCount?.toLocaleString() ?? 0}
             </div>
-            <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
-              利润表 {dbStats?.incomeCount ?? 0} 期 · 更新 {fmtDateTime(dbStats?.latestQuoteTimeMs)}
+            <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
+              利润表 {dbStats?.incomeCount ?? 0} 期 · {fmtDateTime(dbStats?.latestQuoteTimeMs)}
             </div>
           </div>
 
@@ -179,7 +179,7 @@ export const MarketExplorerView: React.FC<Props> = ({
             className="dsh-card px-3.5 py-2.5 cursor-pointer hover:border-[var(--dsw-brand)] transition"
             onClick={() => onNavigateTab('accounts')}
           >
-            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)]">同花顺并发账号池</div>
+            <div className="text-[11.5px] text-[var(--dsw-label-tertiary)] truncate">同花顺并发账号池</div>
             <div className="text-lg font-bold mt-0.5 flex items-center gap-1.5">
               <span
                 className={`inline-block w-2 h-2 rounded-full ${
@@ -190,24 +190,24 @@ export const MarketExplorerView: React.FC<Props> = ({
                 {poolSummary?.healthyAccounts ?? 0} / {poolSummary?.totalAccounts ?? 0}
               </span>
             </div>
-            <div className="text-[11px] text-[var(--dsw-label-tertiary)]">
+            <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
               并发容量 {poolSummary?.aggregateQpsCapacity ?? 0} QPS
             </div>
           </div>
         </div>
 
-        <div className="col-span-4 dsh-card px-4 py-2.5 flex flex-col justify-between">
-          <div className="text-xs font-medium text-[var(--dsw-label-secondary)] flex items-center justify-between">
+        <div className="w-full 2xl:w-[330px] dsh-card px-4 py-2.5 flex flex-col justify-between gap-2">
+          <div className="text-xs font-medium text-[var(--dsw-label-secondary)] flex items-center justify-between gap-2">
             <span>快捷数据与选股操作</span>
             <button
               onClick={() => onNavigateTab('screener')}
-              className="text-[var(--dsw-brand-text)] hover:underline flex items-center gap-1 cursor-pointer text-xs"
+              className="text-[var(--dsw-brand-text)] hover:underline flex items-center gap-1 cursor-pointer text-xs whitespace-nowrap"
             >
               <Sparkles size={12} />
               <span>前往双模筛选台 →</span>
             </button>
           </div>
-          <div className="flex items-center gap-2 mt-1.5">
+          <div className="flex items-center gap-2">
             <button className="dsh-btn dsh-btn-primary flex-1" onClick={handleQuickSyncSnapshots}>
               <RefreshCw size={13} />
               <span>
@@ -217,12 +217,12 @@ export const MarketExplorerView: React.FC<Props> = ({
               </span>
             </button>
             <button
-              className="dsh-btn"
+              className="dsh-btn shrink-0"
               onClick={handleSeedDemo}
               title="一键重置或载入30只A股行业龙头全套K线与财报样本"
             >
               <Database size={13} />
-              <span>演示样本</span>
+              <span>重置演示库</span>
             </button>
           </div>
         </div>
