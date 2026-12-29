@@ -2,12 +2,14 @@ name: Build & Publish Windows Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0)'
+        description: 'Release version (e.g. 0.2.0)'
         required: true
         type: string
       notes:
@@ -18,6 +20,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-windows:
     runs-on: windows-latest
@@ -25,37 +31,77 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Decide whether to publish Release
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $inputVer = "${{ inputs.version }}".Trim()
+          $refName = "${{ github.ref_name }}"
+          $refType = "${{ github.ref_type }}"
+          $eventName = "${{ github.event_name }}"
+
+          if ($inputVer) {
+            $ver = $inputVer.TrimStart('v', 'V')
+          } elseif ($refType -eq 'tag' -and $refName -match '^v\d+') {
+            $ver = $refName.TrimStart('v', 'V')
+          } else {
+            $ver = $pkgVer
+          }
+
+          $tag = "v$ver"
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          if ($eventName -eq 'push' -and $refType -eq 'branch') {
+            gh release view $tag 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Release $tag already exists on GitHub; skipping duplicate build on main push."
+              "should_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              exit 0
+            }
+          }
+
+          Write-Host "Proceeding to build and publish FDC $tag"
+          "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Setup pnpm
+        if: steps.check.outputs.should_release == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Setup Node.js 22
+        if: steps.check.outputs.should_release == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: 'pnpm'
 
       - name: Install dependencies
+        if: steps.check.outputs.should_release == 'true'
         run: pnpm install --frozen-lockfile=false
 
       - name: Build Renderer & Electron Host
+        if: steps.check.outputs.should_release == 'true'
         run: pnpm build
 
       - name: Package Windows NSIS Installer & latest.yml
+        if: steps.check.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win nsis --publish never
 
       - name: Publish GitHub Release Assets
+        if: steps.check.outputs.should_release == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $ver = if ("${{ inputs.version }}") { "${{ inputs.version }}".TrimStart('v','V') } else { $pkgVer }
-          $tag = "v$ver"
-          $notes = if ("${{ inputs.notes }}") { "${{ inputs.notes }}" } else { "FDC 扶摇金融决策台 $tag 正式版（支持客户端内一键检测与增量自动更新）。" }
+          $tag = "${{ steps.check.outputs.tag }}"
+          $customNotes = "${{ inputs.notes }}".Trim()
 
           $assets = Get-ChildItem -Path "dist-release" -File | Where-Object {
             $_.Name -match '\.exe$' -or $_.Name -match '\.blockmap$' -or $_.Name -eq 'latest.yml'
@@ -68,6 +114,8 @@ jobs:
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
+          } elseif ($customNotes) {
+            gh release create $tag @assets --target "${{ github.sha }}" --title "FDC $tag" --notes $customNotes
           } else {
-            gh release create $tag @assets --title "FDC $tag" --notes $notes
+            gh release create $tag @assets --target "${{ github.sha }}" --title "FDC $tag" --generate-notes
           }
