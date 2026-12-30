@@ -230,9 +230,12 @@ export class AutomationSchedulerService {
         let syncNote = '本地库直接筛选';
         if (this.pool.hasUsableAccount()) {
           const syncKind =
-            task.actionKind === 'sync_10d_parquet_and_math' ? 'market_dump_10d' : 'snapshots';
+            task.actionKind === 'sync_10d_parquet_and_math' ? 'auto_kline_sync' : 'snapshots';
           await this.sync.startTask(syncKind);
-          syncNote = syncKind === 'market_dump_10d' ? '已完成10日Parquet增量同步' : '已完成多账号快照刷新';
+          syncNote =
+            syncKind === 'auto_kline_sync'
+              ? '已完成智能日K与复权同步(含断层检测)'
+              : '已完成多账号快照刷新';
         } else {
           syncNote = '账号池未配置在线Key，基于本地现有数仓执行';
         }

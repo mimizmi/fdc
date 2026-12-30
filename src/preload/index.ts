@@ -8,6 +8,7 @@ import type {
   FdcPluginManifest,
   FdcSkillDetail,
   FdcSkillSummary,
+  KlineAdjustMode,
   LlmRegistrySnapshot,
   MathScreenerRequest,
   MathScreenerResponse,
@@ -36,7 +37,10 @@ export const fdcApi = {
   getStockDetail: (
     thscode: string,
     period: 'annual' | 'quarterly' = 'quarterly',
-  ): Promise<StockDetailBundle> => ipcRenderer.invoke('db:stock-detail', thscode, period),
+    adjust: KlineAdjustMode = 'forward',
+    maxBars = 3000,
+  ): Promise<StockDetailBundle> =>
+    ipcRenderer.invoke('db:stock-detail', thscode, period, adjust, maxBars),
   toggleWatchlist: (thscode: string, forceState?: boolean): Promise<boolean> =>
     ipcRenderer.invoke('db:toggle-watchlist', thscode, forceState),
   batchWatchlist: (thscodes: string[]): Promise<number> =>

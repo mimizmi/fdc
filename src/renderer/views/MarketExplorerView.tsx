@@ -171,7 +171,10 @@ export const MarketExplorerView: React.FC<Props> = ({
               {dbStats?.dailyBarCount?.toLocaleString() ?? 0}
             </div>
             <div className="text-[11px] text-[var(--dsw-label-tertiary)] truncate">
-              覆盖 {dbStats?.dailyBarStocks ?? 0} 只股票
+              {dbStats?.dailyBarStocks ?? 0} 股
+              {dbStats?.earliestBarDateMs && dbStats?.latestBarDateMs
+                ? ` · ${new Date(dbStats.earliestBarDateMs + 8 * 3600 * 1000).toISOString().slice(0, 10)}~${new Date(dbStats.latestBarDateMs + 8 * 3600 * 1000).toISOString().slice(0, 10)}`
+                : ''}
             </div>
           </div>
 

@@ -14,12 +14,18 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  DbCoverageStats,
   SyncProgressEvent,
   SyncTaskKind,
   ThsAccountStatus,
   ThsAccountView,
   ThsPoolSummary,
 } from '../../shared/types';
+
+function fmtYmd(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '--';
+  return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
 
 interface Props {
   accounts: ThsAccountView[];
@@ -55,10 +61,27 @@ export const AccountPoolView: React.FC<Props> = ({
   const [checkingAll, setCheckingAll] = useState(false);
   const [finScope, setFinScope] = useState<'watchlist' | 'top200' | 'all'>('watchlist');
   const [notice, setNotice] = useState<string | null>(null);
+  const [localStats, setLocalStats] = useState<DbCoverageStats | null>(null);
+
+  const refreshLocalWarehouseStats = async () => {
+    try {
+      const st = await window.fdc.getDbStats();
+      setLocalStats(st);
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     onRefreshAccounts();
+    void refreshLocalWarehouseStats();
   }, []);
+
+  useEffect(() => {
+    if (activeJob?.status === 'completed') {
+      void refreshLocalWarehouseStats();
+    }
+  }, [activeJob?.status]);
 
   const flash = (msg: string) => {
     setNotice(msg);
@@ -140,6 +163,7 @@ export const AccountPoolView: React.FC<Props> = ({
       await window.fdc.startSyncTask(kind, { scope: finScope });
       await onRefreshStats();
       await onRefreshAccounts();
+      await refreshLocalWarehouseStats();
     } catch (err) {
       flash(err instanceof Error ? err.message : String(err));
     }
@@ -431,10 +455,48 @@ export const AccountPoolView: React.FC<Props> = ({
       {/* Multi-Concurrent Data Sync Tasks Workbench */}
       <div className="grid grid-cols-12 gap-4">
         <div className="col-span-7 dsh-card p-4 space-y-3">
-          <h3 className="text-sm font-semibold flex items-center gap-2">
-            <Zap size={15} className="text-[var(--dsw-brand)]" />
-            <span>多并发数据采集与本地 DuckDB 同步任务</span>
-          </h3>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <Zap size={15} className="text-[var(--dsw-brand)]" />
+              <span>多并发数据采集与本地 DuckDB 同步任务</span>
+            </h3>
+            {localStats && (
+              <span className="text-[11px] text-[var(--dsw-label-secondary)] tabular-nums">
+                日K跨度: <strong>{fmtYmd(localStats.earliestBarDateMs)}</strong> ~{' '}
+                <strong>{fmtYmd(localStats.latestBarDateMs)}</strong> · 最新就绪{' '}
+                <strong>{localStats.upToDateBarStocks.toLocaleString()}</strong> /{' '}
+                {localStats.dailyBarStocks.toLocaleString()} 股 · 复权事件{' '}
+                <strong>{localStats.adjustmentEventCount.toLocaleString()}</strong> 条
+              </span>
+            )}
+          </div>
+
+          {localStats &&
+            !localStats.isDemoData &&
+            (localStats.mixedAdjustBarCount > 0 ||
+              localStats.adjustmentEventCount === 0 ||
+              (localStats.dailyBarStocks > 0 && localStats.dailyBarStocks < 1000)) && (
+              <div className="px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-amber-400">
+                  数仓完整性提示：
+                  {localStats.mixedAdjustBarCount > 0
+                    ? `检测到 ${localStats.mixedAdjustBarCount.toLocaleString()} 条历史混杂复权日K；`
+                    : ''}
+                  {localStats.adjustmentEventCount === 0 ? '尚未入库全市场除权除息复权事件；' : ''}
+                  {localStats.dailyBarStocks > 0 && localStats.dailyBarStocks < 1000
+                    ? `当前仅 ${localStats.dailyBarStocks} 只股票含日K；`
+                    : ''}
+                  建议运行一次「智能日K自动同步」完成无断层校准。
+                </span>
+                <button
+                  disabled={isRunning}
+                  onClick={() => triggerSync('auto_kline_sync')}
+                  className="dsh-btn !h-7 !px-2.5 !text-xs"
+                >
+                  <span>一键校准自愈</span>
+                </button>
+              </div>
+            )}
 
           <div className="grid grid-cols-2 gap-3">
             <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] flex flex-col justify-between gap-2">
@@ -456,18 +518,18 @@ export const AccountPoolView: React.FC<Props> = ({
 
             <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] flex flex-col justify-between gap-2">
               <div>
-                <div className="font-semibold text-xs">② 近 10 交易日全市场日 K 极速增量</div>
+                <div className="font-semibold text-xs">② 智能日 K 自动同步 (增量 + 断层保护 + 复权)</div>
                 <p className="text-[11.5px] text-[var(--dsw-label-secondary)] mt-1">
-                  使用官方 Market Dump Parquet 仅消耗 1 次请求同步全市场 ~25万行日 K，并自动重算全市场均线与动量因子。
+                  对标官方 marketdb auto-sync：落后 &le;7 交易日走 10 日增量无缝合并，&gt;7 日或检测到断层自动升级 10 年全量并刷新复权因子。
                 </p>
               </div>
               <button
                 disabled={isRunning}
-                onClick={() => triggerSync('market_dump_10d')}
+                onClick={() => triggerSync('auto_kline_sync')}
                 className="dsh-btn dsh-btn-soft w-full"
               >
                 <HardDriveDownload size={13} />
-                <span>Parquet 增量同步 (10日)</span>
+                <span>智能日 K 与复权同步 (推荐)</span>
               </button>
             </div>
 

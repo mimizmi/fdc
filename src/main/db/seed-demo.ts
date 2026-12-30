@@ -1,4 +1,4 @@
-import type { FdcDuckDB } from './duckdb-engine';
+import { toShanghaiMidnightMs, type FdcDuckDB } from './duckdb-engine';
 import type { KlineBar } from '../../shared/types';
 
 interface DemoStockSeed {
@@ -71,16 +71,13 @@ function mulberry32(seed: number): () => number {
 
 function generateTradingDayTimestamps(count: number): number[] {
   const days: number[] = [];
-  // Anchor around recent Shanghai midnight timestamps
-  const anchor = new Date();
-  anchor.setHours(0, 0, 0, 0);
-  const cursor = new Date(anchor.getTime());
+  let cursorMs = toShanghaiMidnightMs(Date.now());
   while (days.length < count) {
-    const dow = cursor.getDay();
+    const dow = new Date(cursorMs + 8 * 3600 * 1000).getUTCDay();
     if (dow !== 0 && dow !== 6) {
-      days.unshift(cursor.getTime());
+      days.unshift(cursorMs);
     }
-    cursor.setDate(cursor.getDate() - 1);
+    cursorMs -= 86_400_000;
   }
   return days;
 }
@@ -152,7 +149,7 @@ export async function seedDemoUniverse(db: FdcDuckDB): Promise<{ stocks: number;
       });
     }
 
-    totalBars += await db.upsertDailyBars(s.thscode, bars, 'forward');
+    totalBars += await db.upsertDailyBars(s.thscode, bars, 'none');
 
     const lastBar = bars[bars.length - 1];
     const prevBar = bars[bars.length - 2];

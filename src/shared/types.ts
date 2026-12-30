@@ -49,11 +49,14 @@ export type SyncTaskKind =
   | 'auction_snapshot'
   | 'special_market_data'
   | 'ths_indices_sectors'
+  | 'auto_kline_sync'
   | 'market_dump_10d'
   | 'market_dump_full'
   | 'adjustment_factors'
   | 'financials_batch'
   | 'single_stock_deep';
+
+export type KlineAdjustMode = 'forward' | 'none' | 'backward';
 
 export interface SyncProgressEvent {
   jobId: string;
@@ -79,7 +82,12 @@ export interface DbCoverageStats {
   latestQuoteTimeMs: number | null;
   dailyBarCount: number;
   dailyBarStocks: number;
+  earliestBarDateMs: number | null;
   latestBarDateMs: number | null;
+  upToDateBarStocks: number;
+  laggingBarStocks: number;
+  mixedAdjustBarCount: number;
+  adjustmentEventCount: number;
   valuationCount: number;
   incomeCount: number;
   balanceCount: number;
@@ -323,6 +331,14 @@ export interface StockSpecialSnapshot {
 export interface StockDetailBundle {
   overview: StockFactorRow | null;
   klines: KlineBar[];
+  klineMeta?: {
+    totalBarsInDb: number;
+    earliestDateMs: number | null;
+    latestDateMs: number | null;
+    adjustApplied: KlineAdjustMode;
+    adjustmentEventsCount: number;
+    appendedLiveQuoteBar: boolean;
+  };
   indicators: {
     report: string | null;
     items: FinancialIndicatorItem[];

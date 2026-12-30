@@ -18,7 +18,12 @@ import {
   Layers,
   FileSpreadsheet,
 } from 'lucide-react';
-import type { FinancialIndicatorItem, KlineBar, StockDetailBundle } from '../../shared/types';
+import type {
+  FinancialIndicatorItem,
+  KlineAdjustMode,
+  KlineBar,
+  StockDetailBundle,
+} from '../../shared/types';
 import { fmtCnyAmount, fmtNum, fmtSignedPct, priceColorClass } from '../utils/format';
 
 interface Props {
@@ -74,14 +79,20 @@ export const StockDetailDrawer: React.FC<Props> = ({
   const [syncingLive, setSyncingLive] = useState(false);
   const [syncNote, setSyncNote] = useState<string | null>(null);
   const [showMa, setShowMa] = useState(true);
+  const [klineAdjust, setKlineAdjust] = useState<KlineAdjustMode>('forward');
+  const [klineRange, setKlineRange] = useState<'6m' | '1y' | '3y' | 'all'>('1y');
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
 
-  const loadDetail = async (code: string, p: 'quarterly' | 'annual') => {
+  const loadDetail = async (
+    code: string,
+    p: 'quarterly' | 'annual',
+    adj: KlineAdjustMode = klineAdjust,
+  ) => {
     setLoading(true);
     try {
-      const data = await window.fdc.getStockDetail(code, p);
+      const data = await window.fdc.getStockDetail(code, p, adj, 3000);
       setBundle(data);
     } finally {
       setLoading(false);
@@ -91,11 +102,11 @@ export const StockDetailDrawer: React.FC<Props> = ({
   useEffect(() => {
     setSyncNote(null);
     if (thscode) {
-      loadDetail(thscode, period);
+      void loadDetail(thscode, period, klineAdjust);
     } else {
       setBundle(null);
     }
-  }, [thscode, period]);
+  }, [thscode, period, klineAdjust]);
 
   // Render TradingView Lightweight Chart v5
   useEffect(() => {
@@ -209,7 +220,24 @@ export const StockDetailDrawer: React.FC<Props> = ({
       ma60.setData(computeMovingAverage(cleanBars, 60) as any);
     }
 
-    chart.timeScale().fitContent();
+    if (klineRange === 'all') {
+      chart.timeScale().fitContent();
+    } else {
+      const countMap: Record<'6m' | '1y' | '3y', number> = {
+        '6m': 125,
+        '1y': 250,
+        '3y': 750,
+      };
+      const visibleBars = countMap[klineRange];
+      if (cleanBars.length <= visibleBars) {
+        chart.timeScale().fitContent();
+      } else {
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(0, cleanBars.length - visibleBars),
+          to: cleanBars.length + 3,
+        });
+      }
+    }
 
     const ro = new ResizeObserver(() => {
       if (el && chartRef.current) {
@@ -223,14 +251,14 @@ export const StockDetailDrawer: React.FC<Props> = ({
       chart.remove();
       chartRef.current = null;
     };
-  }, [bundle, isDark, showMa]);
+  }, [bundle, isDark, showMa, klineRange]);
 
   if (!thscode) return null;
   const ov = bundle?.overview;
 
   const handleToggleWatch = async () => {
     await window.fdc.toggleWatchlist(thscode);
-    await loadDetail(thscode, period);
+    await loadDetail(thscode, period, klineAdjust);
     onWatchlistChanged();
   };
 
@@ -239,9 +267,9 @@ export const StockDetailDrawer: React.FC<Props> = ({
     setSyncNote(null);
     try {
       await window.fdc.startSyncTask('single_stock_deep', { thscode });
-      await loadDetail(thscode, period);
+      await loadDetail(thscode, period, klineAdjust);
       onWatchlistChanged();
-      setSyncNote('已通过同花顺账号池同步最新官方实时行情、K线与三表');
+      setSyncNote('已同步并校准该股完整历史未复权日K、最新除权除息事件、实时快照与财务三表');
     } catch (err) {
       setSyncNote(err instanceof Error ? err.message : String(err));
     } finally {
@@ -421,28 +449,90 @@ export const StockDetailDrawer: React.FC<Props> = ({
         </div>
 
         {/* K-Line Chart Card */}
-        <div className="dsh-card p-3">
-          <div className="flex items-center justify-between mb-2">
+        <div className="dsh-card p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 text-xs font-medium">
               <TrendingUp size={14} className="text-[var(--dsw-brand)]" />
               <span>日 K 线走势与成交量</span>
               {showMa && (
-                <span className="flex items-center gap-2 text-[11px] ml-2">
+                <span className="flex items-center gap-1.5 text-[11px] ml-1">
                   <span className="text-amber-500">● MA5</span>
                   <span className="text-[#5686fe]">● MA20</span>
                   <span className="text-purple-400">● MA60</span>
                 </span>
               )}
             </div>
-            <button
-              className="text-[11px] px-2 py-0.5 rounded border border-[var(--dsw-border)] hover:bg-[var(--dsw-bg-hover)] cursor-pointer"
-              onClick={() => setShowMa((v) => !v)}
-            >
-              {showMa ? '隐藏均线' : '显示均线'}
-            </button>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex items-center rounded-md border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: '6m', label: '6月' },
+                    { id: '1y', label: '1年' },
+                    { id: '3y', label: '3年' },
+                    { id: 'all', label: '10年全量' },
+                  ] as const
+                ).map((rng) => (
+                  <button
+                    key={rng.id}
+                    onClick={() => setKlineRange(rng.id)}
+                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                      klineRange === rng.id
+                        ? 'bg-[var(--dsw-brand)] text-white font-medium'
+                        : 'text-[var(--dsw-label-secondary)]'
+                    }`}
+                  >
+                    {rng.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center rounded-md border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'forward', label: '前复权' },
+                    { id: 'none', label: '不复权' },
+                    { id: 'backward', label: '后复权' },
+                  ] as const
+                ).map((adj) => (
+                  <button
+                    key={adj.id}
+                    onClick={() => setKlineAdjust(adj.id)}
+                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                      klineAdjust === adj.id
+                        ? 'bg-[var(--dsw-bg-elevated)] font-semibold text-[var(--dsw-label-primary)]'
+                        : 'text-[var(--dsw-label-secondary)]'
+                    }`}
+                  >
+                    {adj.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                className="text-[11px] px-2 py-0.5 rounded border border-[var(--dsw-border)] hover:bg-[var(--dsw-bg-hover)] cursor-pointer"
+                onClick={() => setShowMa((v) => !v)}
+              >
+                {showMa ? '隐藏均线' : '均线'}
+              </button>
+            </div>
           </div>
+
           {bundle && bundle.klines.length > 0 ? (
-            <div ref={chartContainerRef} className="w-full h-[245px]" />
+            <>
+              <div ref={chartContainerRef} className="w-full h-[245px]" />
+              <div className="flex items-center justify-between text-[11px] text-[var(--dsw-label-tertiary)] tabular-nums pt-0.5">
+                <span>
+                  覆盖区间: {toYmd(bundle.klines[0].date_ms)} ~{' '}
+                  {toYmd(bundle.klines[bundle.klines.length - 1].date_ms)}（已载入{' '}
+                  {bundle.klines.length.toLocaleString()} 根日K
+                  {bundle.klineMeta?.appendedLiveQuoteBar ? ' · 含最新实时日K' : ''}）
+                </span>
+                <span>
+                  复权事件 {bundle.klineMeta?.adjustmentEventsCount ?? 0} 次
+                </span>
+              </div>
+            </>
           ) : (
             <div className="h-[180px] flex items-center justify-center text-xs text-[var(--dsw-label-tertiary)]">
               {loading ? '正在加载 K 线序列...' : '暂无本地日 K 数据，可点击右上角「实时刷新」或通过 Parquet 导入'}
