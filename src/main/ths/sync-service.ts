@@ -9,8 +9,10 @@ import type {
   SyncProgressEvent,
   SyncTaskKind,
 } from '../../shared/types';
-import { FdcDuckDB } from '../db/duckdb-engine';
+import { FdcDuckDB, toShanghaiMidnightMs } from '../db/duckdb-engine';
 import { ThsAccountPool } from './account-pool';
+
+const MAX_INCREMENTAL_LAG_TRADING_DAYS = 7;
 
 async function runConcurrentPool<T>(
   items: T[],
@@ -120,8 +122,9 @@ export class ThsSyncService {
       auction_snapshot: '全市场集合竞价与流通市值专项并发快照',
       special_market_data: '同步全市场公开特色盘面数据 (涨跌停池/龙虎榜/热榜/异动)',
       ths_indices_sectors: '同步同花顺行业与概念指数目录、行情及成分股归属',
-      market_dump_10d: '极速增量同步全市场近 10 交易日日 K (Parquet Dump)',
-      market_dump_full: '全量构建全市场 10 年日 K 历史库 (Parquet Dump)',
+      auto_kline_sync: '智能日 K 自动同步 (<=7交易日增量 / >7交易日自动全量 + 复权因子)',
+      market_dump_10d: '智能增量同步全市场近 10 交易日日 K (带断层自动补全保护)',
+      market_dump_full: '全量构建全市场 10 年日 K 历史库 + 复权因子 (Parquet Dump)',
       adjustment_factors: '同步全市场除权除息复权事件库 (Parquet Dump)',
       financials_batch: '多账号并发采集财务三表与五维财务指标',
       single_stock_deep: `单股全维实时拉取 (${options.thscode ?? ''})`,
@@ -164,14 +167,15 @@ export class ThsSyncService {
         case 'ths_indices_sectors':
           await this.runThsIndicesSectorsSync(signal);
           break;
+        case 'auto_kline_sync':
         case 'market_dump_10d':
-          await this.runMarketDumpSync('daily-k-10d', signal);
+          await this.runSmartKlineSync(false, signal);
           break;
         case 'market_dump_full':
-          await this.runMarketDumpSync('daily-k', signal);
+          await this.runSmartKlineSync(true, signal);
           break;
         case 'adjustment_factors':
-          await this.runMarketDumpSync('adjustment-factors', signal);
+          await this.runAdjustmentFactorsOnlySync(signal);
           break;
         case 'financials_batch':
           await this.runFinancialsBatchSync(options.scope ?? 'watchlist', options.report, signal);
@@ -209,9 +213,13 @@ export class ThsSyncService {
   }
 
   private async ensureUniverseReady(signal: AbortSignal): Promise<string[]> {
+    const purged = await this.db.purgeDemoDataIfActive();
+    if (purged) {
+      this.emit({ message: '已清理初始演示样本，准备写入官方真实全量数据...' }, '已清理 30 只演示样本残留记录');
+    }
     const stats = await this.db.getCoverageStats();
-    if (stats.tickerCount < 100 || stats.isDemoData) {
-      this.emit({ message: '首次同步全市场代码表...' }, '代码表不足或处于演示样本状态，先同步官方全 A 代码表');
+    if (stats.tickerCount < 100) {
+      this.emit({ message: '首次同步全市场代码表...' }, '代码表不足，先同步官方全 A 代码表');
       await this.runUniverseSync(signal);
     }
     const { rows } = await this.db.queryRows<{ thscode: string }>(
@@ -223,6 +231,7 @@ export class ThsSyncService {
   }
 
   private async runUniverseSync(signal: AbortSignal): Promise<void> {
+    await this.db.purgeDemoDataIfActive();
     const pageSize = 2000;
     let offset = 0;
     let totalSaved = 0;
@@ -258,17 +267,14 @@ export class ThsSyncService {
       offset += pageSize;
     }
 
-    // Best-effort sync trading calendar window metadata
+    // Sync official past-1Y trading calendar (zero parameters per official contract)
     try {
-      const now = new Date();
-      const y = now.getFullYear();
-      const cal = await this.pool.request<{ item?: string[] }>(
-        '/api/a-share/calendar/trading-days',
-        { start_date: `${y}-01-01`, end_date: `${y}-12-31` },
-        { signal },
-      );
+      const cal = await this.pool.request<{
+        timestamp?: number;
+        item?: Array<{ date_ms: number; date: string }>;
+      }>('/api/a-share/calendar/trading-days', {}, { signal });
       if (cal?.item?.length) {
-        await this.db.setMeta('trading_days_current_year', JSON.stringify(cal.item));
+        await this.db.setMeta('trading_days_recent_1y', JSON.stringify(cal.item));
       }
     } catch {
       // Optional calendar enrichment
@@ -848,62 +854,246 @@ export class ThsSyncService {
     );
   }
 
-  private async runMarketDumpSync(
-    dumpType: 'daily-k' | 'daily-k-10d' | 'adjustment-factors',
-    signal: AbortSignal,
-  ): Promise<void> {
-    const tmpFile = path.join(this.tempDir, `${dumpType}-${Date.now()}.parquet`);
+  /**
+   * Official marketdb-compatible smart K-line & adjustment-factors sync:
+   * - Purges synthetic demo data on first real sync
+   * - Ensures full A-share universe symbol table exists
+   * - Checks trading-day calendar lag & local stock coverage:
+   *   * Force full OR empty OR <1000 stocks OR mixed-adjusted legacy rows OR lag > 7 trading days -> FULL 10Y daily-k
+   *   * Otherwise -> INCREMENTAL daily-k-10d, with strict window overlap check (if a gap is detected between
+   *     local MAX(date_ms) and 10d Parquet MIN(date_ms), seamlessly escalates to FULL 10Y daily-k!)
+   * - Refreshes full adjustment-factors Parquet dump on every run so forward-adjusted (qfq) K-lines & MAs never drift.
+   */
+  private async runSmartKlineSync(forceFull: boolean, signal: AbortSignal): Promise<void> {
+    await this.ensureUniverseReady(signal);
+    const statsBefore = await this.db.getCoverageStats();
+    const localMaxMs = statsBefore.latestBarDateMs !== null
+      ? toShanghaiMidnightMs(statsBefore.latestBarDateMs)
+      : null;
+
+    let useFull = forceFull;
+    let decisionReason = forceFull ? '用户指定 10 年全量重建' : '';
+
+    // Query official past-1Y trading calendar to measure exact trading-day lag
+    const cal = await this.pool
+      .request<{ timestamp?: number; item?: Array<{ date_ms: number; date: string }> }>(
+        '/api/a-share/calendar/trading-days',
+        {},
+        { signal },
+      )
+      .catch(() => null);
+
+    if (cal?.item?.length) {
+      await this.db.setMeta('trading_days_recent_1y', JSON.stringify(cal.item));
+    }
+
+    if (!useFull) {
+      if (localMaxMs === null || statsBefore.dailyBarCount === 0) {
+        useFull = true;
+        decisionReason = '本地日 K 数仓为空，自动执行 10 年全量建库';
+      } else if (statsBefore.dailyBarStocks < 1000) {
+        useFull = true;
+        decisionReason = `本地日 K 仅覆盖 ${statsBefore.dailyBarStocks} 只股票（不足全市场），自动升级为 10 年全量同步`;
+      } else if (statsBefore.mixedAdjustBarCount > 0) {
+        useFull = true;
+        decisionReason = `检测到 ${statsBefore.mixedAdjustBarCount} 条历史混杂复权记录，自动执行 10 年全量标准化修复`;
+      } else if (cal?.item?.length) {
+        // Count completed trading days strictly after localMaxMs (excluding today if before 16:30 Shanghai when dump may not have today yet)
+        const shNow = new Date(Date.now() + 8 * 3600 * 1000);
+        const todayMidnightMs = toShanghaiMidnightMs(Date.now());
+        const beforeNightlyDump = shNow.getUTCHours() < 17;
+        const lagDays = cal.item.filter((d) => {
+          const dMs = toShanghaiMidnightMs(d.date_ms);
+          if (beforeNightlyDump && dMs >= todayMidnightMs) return false;
+          return dMs > localMaxMs;
+        }).length;
+
+        if (lagDays > MAX_INCREMENTAL_LAG_TRADING_DAYS) {
+          useFull = true;
+          decisionReason = `本地日 K 落后 ${lagDays} 个交易日（超过官方 10 日增量包安全重叠阈值 7 日），自动升级为 10 年全量同步以防断层`;
+        } else {
+          decisionReason = `本地日 K 仅落后 ${lagDays} 个交易日（<=7 日），执行 10 日增量无缝合并`;
+        }
+      } else {
+        const calendarLagDays = Math.floor((toShanghaiMidnightMs(Date.now()) - localMaxMs) / 86_400_000);
+        if (calendarLagDays > 11) {
+          useFull = true;
+          decisionReason = `本地最新日 K 距今已 ${calendarLagDays} 个自然日，自动升级为 10 年全量同步以防中间年份/月份缺失`;
+        } else {
+          decisionReason = '执行 10 日增量 Parquet 同步（含窗口重叠校验）';
+        }
+      }
+    }
+
     this.emit(
-      { completedUnits: 0, totalUnits: 100, percent: 5, message: `正在签发 ${dumpType} 预签名 Parquet 链接...` },
-      `请求 /api/dump/market-dumps/${dumpType}/download-url`,
+      { completedUnits: 3, totalUnits: 100, percent: 3, message: decisionReason },
+      `[同步决策] ${decisionReason}`,
     );
 
-    try {
-      let lastReportMb = -1;
+    const downloadParquetToTemp = async (
+      dumpType: 'daily-k' | 'daily-k-10d' | 'adjustment-factors',
+      pctStart: number,
+      pctSpan: number,
+    ): Promise<string> => {
+      const file = path.join(this.tempDir, `${dumpType}-${Date.now()}.parquet`);
+      this.emit(
+        {
+          completedUnits: pctStart,
+          totalUnits: 100,
+          percent: pctStart,
+          message: `正在签发 ${dumpType} 预签名 Parquet 下载链接...`,
+        },
+        `请求 /api/dump/market-dumps/${dumpType}/download-url`,
+      );
+      let lastMb = -1;
       await this.pool.downloadMarketDumpParquet(
         dumpType,
-        tmpFile,
+        file,
         (downloaded, total) => {
           const mb = Math.floor(downloaded / (1024 * 1024));
-          const pct = total ? Math.min(75, 5 + Math.round((downloaded / total) * 70)) : 45;
-          if (mb !== lastReportMb) {
-            lastReportMb = mb;
+          const pct = total
+            ? Math.min(pctStart + pctSpan, pctStart + Math.round((downloaded / total) * pctSpan))
+            : pctStart + Math.round(pctSpan * 0.6);
+          if (mb !== lastMb) {
+            lastMb = mb;
             const totalText = total ? ` / ${(total / 1048576).toFixed(1)} MB` : '';
             this.emit({
               completedUnits: pct,
               totalUnits: 100,
               percent: pct,
-              message: `正在流式下载 Parquet (${(downloaded / 1048576).toFixed(1)} MB${totalText})...`,
+              message: `正在流式下载 ${dumpType} (${(downloaded / 1048576).toFixed(1)} MB${totalText})...`,
             });
           }
         },
         signal,
       );
+      return file;
+    };
+
+    const cleanupFile = (f: string | null) => {
+      if (!f) return;
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    let klineTmp: string | null = null;
+    let adjTmp: string | null = null;
+    try {
+      if (!useFull) {
+        klineTmp = await downloadParquetToTemp('daily-k-10d', 5, 45);
+        const win = await this.db.inspectParquetDailyWindow(klineTmp);
+        // Zero-gap mathematical guarantee: localMaxMs MUST overlap or touch 10d Parquet's minDateMs!
+        if (localMaxMs !== null && win.minDateMs !== null && localMaxMs < win.minDateMs) {
+          const localStr = new Date(localMaxMs + 8 * 3600 * 1000).toISOString().slice(0, 10);
+          const minStr = new Date(win.minDateMs + 8 * 3600 * 1000).toISOString().slice(0, 10);
+          this.emit(
+            {
+              completedUnits: 52,
+              totalUnits: 100,
+              percent: 52,
+              message: `检测到断层 (${localStr} < 增量包起点 ${minStr})，自动升级下载 10 年全量日 K...`,
+            },
+            `检测到本地最新日 K (${localStr}) 与 10 日增量包起点 (${minStr}) 之间存在缺失窗口，自动切换全量 daily-k 消除断层！`,
+          );
+          cleanupFile(klineTmp);
+          klineTmp = null;
+          useFull = true;
+        } else {
+          this.emit(
+            { completedUnits: 55, totalUnits: 100, percent: 55, message: '正在合并 10 日增量日 K 至本地 DuckDB...' },
+            `10 日增量窗口校验通过，开始入库 ${win.rowCount.toLocaleString()} 行日 K`,
+          );
+          const rows = await this.db.ingestParquetDailyBars(klineTmp, 'incremental');
+          this.emit(
+            { completedUnits: 70, totalUnits: 100, percent: 70 },
+            `成功增量合并 ${rows.toLocaleString()} 行日 K 线`,
+          );
+        }
+      }
+
+      if (useFull) {
+        klineTmp = await downloadParquetToTemp('daily-k', 8, 55);
+        this.emit(
+          { completedUnits: 66, totalUnits: 100, percent: 66, message: '全量 Parquet 下载完成，正在高速标准化写入 DuckDB...' },
+          '开始执行 DuckDB read_parquet() 全量 10 年日 K 覆盖校准入库',
+        );
+        const rows = await this.db.ingestParquetDailyBars(klineTmp, 'full');
+        this.emit(
+          { completedUnits: 76, totalUnits: 100, percent: 76 },
+          `成功入库 ${rows.toLocaleString()} 行全市场 10 年未复权标准日 K 线`,
+        );
+      }
+
+      cleanupFile(klineTmp);
+      klineTmp = null;
+
+      // Always keep adjustment-factors in sync alongside K-line updates (official marketdb auto_sync design)
+      try {
+        adjTmp = await downloadParquetToTemp('adjustment-factors', 78, 10);
+        const adjRows = await this.db.ingestParquetAdjustmentFactors(adjTmp);
+        this.emit(
+          { completedUnits: 90, totalUnits: 100, percent: 90, message: `已同步 ${adjRows.toLocaleString()} 条除权除息复权事件` },
+          `已同步更新 ${adjRows.toLocaleString()} 条全市场除权除息复权事件`,
+        );
+      } catch (adjErr) {
+        this.emit(
+          { completedUnits: 90, totalUnits: 100, percent: 90 },
+          `复权事件增量刷新跳过（保留已有复权库）：${adjErr instanceof Error ? adjErr.message : String(adjErr)}`,
+        );
+      }
 
       this.emit(
-        { completedUnits: 80, totalUnits: 100, percent: 80, message: 'Parquet 下载完毕，正在高速写入本地 DuckDB...' },
-        '开始执行 DuckDB read_parquet() 批量去重入库',
+        {
+          completedUnits: 93,
+          totalUnits: 100,
+          percent: 93,
+          message: '正在基于前复权序列向量化重算全市场均线、多周期 VWAP、RSI/CMF 与动量因子...',
+        },
+        '开始基于前复权日 K 重算全市场多周期 VWAP、MA5~250、RSI/MFI/CMF 与风险因子',
       );
+      await this.db.recomputeTechnicalFactors();
+    } finally {
+      cleanupFile(klineTmp);
+      cleanupFile(adjTmp);
+    }
+  }
 
-      if (dumpType === 'adjustment-factors') {
-        const rows = await this.db.ingestParquetAdjustmentFactors(tmpFile);
-        this.emit(
-          { completedUnits: 100, totalUnits: 100, percent: 100 },
-          `成功入库 ${rows.toLocaleString()} 条除权除息复权因子记录`,
-        );
-      } else {
-        const rows = await this.db.ingestParquetDailyBars(tmpFile);
-        this.emit(
-          { completedUnits: 92, totalUnits: 100, percent: 92, message: '正在向量化重算全市场均线、VWAP、RSI/CMF/MFI 与动量因子...' },
-          `成功入库 ${rows.toLocaleString()} 行日 K 线，开始重算全市场多周期 VWAP、均线、震荡与风险因子`,
-        );
-        await this.db.recomputeTechnicalFactors();
-      }
+  private async runAdjustmentFactorsOnlySync(signal: AbortSignal): Promise<void> {
+    await this.db.purgeDemoDataIfActive();
+    const tmpFile = path.join(this.tempDir, `adjustment-factors-${Date.now()}.parquet`);
+    this.emit(
+      { completedUnits: 5, totalUnits: 100, percent: 5, message: '正在签发复权事件 Parquet 链接...' },
+      '请求 /api/dump/market-dumps/adjustment-factors/download-url',
+    );
+    try {
+      await this.pool.downloadMarketDumpParquet(
+        'adjustment-factors',
+        tmpFile,
+        (downloaded, total) => {
+          const pct = total ? Math.min(75, 5 + Math.round((downloaded / total) * 70)) : 50;
+          this.emit({
+            completedUnits: pct,
+            totalUnits: 100,
+            percent: pct,
+            message: `正在流式下载复权事件 Parquet (${(downloaded / 1048576).toFixed(1)} MB)...`,
+          });
+        },
+        signal,
+      );
+      const rows = await this.db.ingestParquetAdjustmentFactors(tmpFile);
+      this.emit(
+        { completedUnits: 90, totalUnits: 100, percent: 90, message: '正在重算前复权技术指标...' },
+        `成功入库 ${rows.toLocaleString()} 条除权除息复权事件，开始重算前复权技术因子`,
+      );
+      await this.db.recomputeTechnicalFactors();
     } finally {
       try {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       } catch {
-        // ignore cleanup error
+        // ignore
       }
     }
   }
@@ -1045,55 +1235,95 @@ export class ThsSyncService {
 
   /**
    * Instant live deep sync for a single stock across Quote + Valuation + Auction/MarketCap +
-   * 1.5Y Forward Daily K + 3 Statements + 24 Indicators + Institution Dragon-Tiger + Anomaly Analysis.
+   * Full/Incremental Unadjusted Daily K + Corporate Action Adjustment Events +
+   * 3 Statements + 24 Indicators + Institution Dragon-Tiger + Anomaly Analysis.
    */
   async syncSingleStockDeep(thscode: string, signal?: AbortSignal): Promise<void> {
+    const cleanCode = thscode.trim().toUpperCase();
     const endMs = Date.now();
-    const startMs = endMs - 450 * 24 * 3600 * 1000;
+
+    // Check existing unadjusted history for this stock:
+    // If complete and free of mixed 'forward' rows, fetch incremental tail with 10-day overlap;
+    // otherwise fetch full 10-year unadjusted history (3640 days <= 10Y API limit) to repair any missing years!
+    const existingRes = await this.db.queryRows<{
+      cnt: number;
+      max_ms: number | null;
+      mixed_cnt: number;
+    }>(`
+      SELECT
+        CAST(COUNT(*) AS DOUBLE) AS cnt,
+        CAST(MAX(date_ms) AS DOUBLE) AS max_ms,
+        CAST(SUM(CASE WHEN COALESCE(adjusted, 'none') <> 'none' THEN 1 ELSE 0 END) AS DOUBLE) AS mixed_cnt
+      FROM daily_bars
+      WHERE thscode = '${cleanCode.replace(/'/g, "''")}'
+    `);
+    const exRow = existingRes.rows[0];
+    const hasCleanHistory =
+      Number(exRow?.cnt ?? 0) >= 240 &&
+      Number(exRow?.mixed_cnt ?? 0) === 0 &&
+      exRow?.max_ms !== null &&
+      exRow?.max_ms !== undefined &&
+      endMs - Number(exRow.max_ms) < 365 * 86_400_000;
+
+    const startMs = hasCleanHistory
+      ? Math.max(0, Number(exRow!.max_ms) - 10 * 86_400_000)
+      : endMs - 3640 * 86_400_000;
     const report = guessLatestReportPeriod();
 
-    const [quoteRes, valRes, aucRes, klineRes, incQ, incA, balQ, cfQ, lhbInstRes, anomRes] =
+    const [quoteRes, valRes, aucRes, klineRes, adjRes, incQ, incA, balQ, cfQ, lhbInstRes, anomRes] =
       await Promise.all([
         this.pool.request<{ timestamp: number | null; item: any[] }>(
           '/api/a-share/prices/snapshot',
-          { thscodes: thscode },
+          { thscodes: cleanCode },
           { signal },
         ),
         this.pool.request<{ timestamp: number | null; item: any[] }>(
           '/api/a-share/valuations/snapshot',
-          { thscodes: thscode },
+          { thscodes: cleanCode },
           { signal },
         ),
         this.pool
           .request<{ timestamp: number | null; auction_phase?: string; item: any[] }>(
             '/api/a-share/auction/snapshot',
-            { thscodes: thscode, stage: 'final' },
+            { thscodes: cleanCode, stage: 'final' },
             { signal },
           )
           .catch(() => null),
+        // Always pull raw unadjusted ('none') bars so daily_bars stays 100% consistent with Market Dumps!
         this.pool.request<{ item: Array<{ thscode: string; item: KlineBar[] }> }>(
           '/api/a-share/prices/historical-batch',
-          { thscodes: thscode, interval: '1d', start: startMs, end: endMs, adjust: 'forward' },
+          { thscodes: cleanCode, interval: '1d', start: startMs, end: endMs, adjust: 'none' },
+          { signal },
+        ),
+        this.pool
+          .request<{
+            item?: Array<{
+              ex_date_ms: number;
+              dividend_per_share?: number | null;
+              per_share_bonus?: number | null;
+              allotment_ratio?: number | null;
+              allotment_price?: number | null;
+            }>;
+          }>('/api/a-share/corporate-actions/adjustment-factors', { thscode: cleanCode }, { signal })
+          .catch(() => null),
+        this.pool.request<{ item: any[] }>(
+          '/api/a-share/financials/income-statements',
+          { thscode: cleanCode, period: 'quarterly', limit: 8 },
           { signal },
         ),
         this.pool.request<{ item: any[] }>(
           '/api/a-share/financials/income-statements',
-          { thscode, period: 'quarterly', limit: 8 },
-          { signal },
-        ),
-        this.pool.request<{ item: any[] }>(
-          '/api/a-share/financials/income-statements',
-          { thscode, period: 'annual', limit: 5 },
+          { thscode: cleanCode, period: 'annual', limit: 5 },
           { signal },
         ),
         this.pool.request<{ item: any[] }>(
           '/api/a-share/financials/balance-sheets',
-          { thscode, period: 'quarterly', limit: 8 },
+          { thscode: cleanCode, period: 'quarterly', limit: 8 },
           { signal },
         ),
         this.pool.request<{ item: any[] }>(
           '/api/a-share/financials/cash-flow-statements',
-          { thscode, period: 'quarterly', limit: 8 },
+          { thscode: cleanCode, period: 'quarterly', limit: 8 },
           { signal },
         ),
         this.pool
@@ -1108,12 +1338,12 @@ export class ThsSyncService {
               org_sell_num?: number | null;
               org_net_rate?: number | null;
             }>;
-          }>('/api/a-share/special-data/dragon-tiger-stock-institution', { thscode }, { signal })
+          }>('/api/a-share/special-data/dragon-tiger-stock-institution', { thscode: cleanCode }, { signal })
           .catch(() => null),
         this.pool
           .request<{
             item?: Array<{ thscode: string; tag_name?: string; analysis_content?: string }>;
-          }>('/api/a-share/special-data/anomaly-analysis-stock', { thscodes: thscode }, { signal })
+          }>('/api/a-share/special-data/anomaly-analysis-stock', { thscodes: cleanCode }, { signal })
           .catch(() => null),
       ]);
 
@@ -1126,24 +1356,32 @@ export class ThsSyncService {
         aucRes.timestamp,
       );
     }
+    if (adjRes?.item) {
+      await this.db.upsertStockAdjustmentFactors(cleanCode, adjRes.item);
+    }
 
-    const klineGroup = klineRes?.item?.find((g) => g.thscode === thscode);
+    const klineGroup = klineRes?.item?.find((g) => g.thscode.toUpperCase() === cleanCode);
     if (klineGroup?.item?.length) {
-      await this.db.upsertDailyBars(thscode, klineGroup.item, 'forward');
+      if (!hasCleanHistory) {
+        await this.db.exec(
+          `DELETE FROM daily_bars WHERE thscode = '${cleanCode.replace(/'/g, "''")}';`,
+        );
+      }
+      await this.db.upsertDailyBars(cleanCode, klineGroup.item, 'none');
       await this.db.recomputeTechnicalFactors();
     }
 
     if (incQ?.item?.length) {
-      await this.db.upsertIncomeStatements(incQ.item.map((r) => ({ ...r, thscode, period: 'quarterly' })));
+      await this.db.upsertIncomeStatements(incQ.item.map((r) => ({ ...r, thscode: cleanCode, period: 'quarterly' })));
     }
     if (incA?.item?.length) {
-      await this.db.upsertIncomeStatements(incA.item.map((r) => ({ ...r, thscode, period: 'annual' })));
+      await this.db.upsertIncomeStatements(incA.item.map((r) => ({ ...r, thscode: cleanCode, period: 'annual' })));
     }
     if (balQ?.item?.length) {
-      await this.db.upsertBalanceSheets(balQ.item.map((r) => ({ ...r, thscode, period: 'quarterly' })));
+      await this.db.upsertBalanceSheets(balQ.item.map((r) => ({ ...r, thscode: cleanCode, period: 'quarterly' })));
     }
     if (cfQ?.item?.length) {
-      await this.db.upsertCashFlows(cfQ.item.map((r) => ({ ...r, thscode, period: 'quarterly' })));
+      await this.db.upsertCashFlows(cfQ.item.map((r) => ({ ...r, thscode: cleanCode, period: 'quarterly' })));
     }
 
     if (lhbInstRes?.item?.length) {
@@ -1151,7 +1389,7 @@ export class ThsSyncService {
         lhbInstRes.item.find((x) => x.range_days === 1) ?? lhbInstRes.item[0];
       await this.db.upsertDragonTigerItems(lhbInstRes.trade_date ?? null, [
         {
-          thscode,
+          thscode: cleanCode,
           org_net_value: preferred.org_net_value ?? null,
           org_net_rate: preferred.org_net_rate ?? null,
           org_buy_num: preferred.org_buy_num ?? null,
@@ -1164,7 +1402,7 @@ export class ThsSyncService {
     if (anomRes?.item?.length) {
       await this.db.upsertStockAnomalies(
         anomRes.item.map((x) => ({
-          thscode: x.thscode || thscode,
+          thscode: x.thscode || cleanCode,
           anomaly_tag: x.tag_name ?? null,
           anomaly_reason: x.analysis_content ?? null,
         })),
@@ -1178,9 +1416,9 @@ export class ThsSyncService {
         const ind = await this.pool.request<{
           report: string;
           abilities: Array<{ ability: string; indicators: Array<{ index_id: string; value: string | null }> }>;
-        }>('/api/a-share/financials/indicators', { thscode, report: candidateReport }, { signal });
+        }>('/api/a-share/financials/indicators', { thscode: cleanCode, report: candidateReport }, { signal });
         if (ind?.abilities?.length) {
-          await this.db.upsertFinancialIndicators(thscode, ind.report || candidateReport, ind.abilities);
+          await this.db.upsertFinancialIndicators(cleanCode, ind.report || candidateReport, ind.abilities);
           break;
         }
       } catch {

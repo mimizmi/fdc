@@ -229,8 +229,15 @@ function registerIpcHandlers(c: HostContainer): void {
     const res = await seedDemoUniverse(c.db);
     return { ...res, stats: await c.db.getCoverageStats() };
   });
-  ipcMain.handle('db:stock-detail', (_e, thscode: string, period: 'annual' | 'quarterly') =>
-    c.db.getStockDetailBundle(thscode, period),
+  ipcMain.handle(
+    'db:stock-detail',
+    (
+      _e,
+      thscode: string,
+      period: 'annual' | 'quarterly',
+      adjust: 'forward' | 'none' | 'backward' = 'forward',
+      maxBars = 3000,
+    ) => c.db.getStockDetailBundle(thscode, period, adjust, maxBars),
   );
   ipcMain.handle('db:toggle-watchlist', (_e, thscode: string, forceState?: boolean) =>
     c.db.toggleWatchlist(thscode, forceState),

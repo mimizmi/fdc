@@ -468,6 +468,165 @@ async function main() {
       assert.equal(lhbScreened.rows[0]?.thscode, '300308.SZ');
       console.log('  ✓ Public HiThink Auction, Special-Data (Limit/LHB/Hot) & THS Sector Indices sync verified');
 
+      // 6C. Verify 10-Year 2,400-Bar Non-Truncation, Official QFQ/HFQ Split Adjustment & Parquet Gap Auto-Escalation
+      const fullParquetPath = path.join(tmpDir, 'mock_full_10y.parquet').replace(/\\/g, '/');
+      const incParquetPath = path.join(tmpDir, 'mock_inc_10d.parquet').replace(/\\/g, '/');
+      const adjParquetPath = path.join(tmpDir, 'mock_adj_events.parquet').replace(/\\/g, '/');
+
+      // Build 2,400 trading days ending at 2026-12-29 Shanghai 00:00:00, with a 10-for-10 split (per_share_bonus=1.0) 10 bars ago
+      const baseEndMs = Date.UTC(2026, 11, 29) - 8 * 3600 * 1000; // 2026-12-29 00:00:00+08:00 (Tuesday)
+      const tenYearDays = [];
+      let curMs = baseEndMs;
+      while (tenYearDays.length < 2400) {
+        const dow = new Date(curMs + 8 * 3600 * 1000).getUTCDay();
+        if (dow !== 0 && dow !== 6) tenYearDays.unshift(curMs);
+        curMs -= 86_400_000;
+      }
+      const splitDayMs = tenYearDays[tenYearDays.length - 10];
+
+      await db.exec(`
+        CREATE TEMP TABLE tmp_gen_full AS
+        SELECT
+          '600519.SH' AS thscode,
+          'CNY' AS currency,
+          '1d' AS interval,
+          'none' AS adjusted,
+          CAST(unnest AS BIGINT) AS date_ms,
+          CASE WHEN unnest < ${splitDayMs} THEN 2000.0 ELSE 1000.0 END AS open_price,
+          CASE WHEN unnest < ${splitDayMs} THEN 2020.0 ELSE 1010.0 END AS high_price,
+          CASE WHEN unnest < ${splitDayMs} THEN 1980.0 ELSE 990.0 END AS low_price,
+          CASE WHEN unnest < ${splitDayMs} THEN 2000.0 ELSE 1000.0 END AS close_price,
+          CASE WHEN unnest < ${splitDayMs} THEN 1000000.0 ELSE 2000000.0 END AS volume,
+          2000000000.0 AS turnover
+        FROM UNNEST([${tenYearDays.join(',')}]);
+        COPY tmp_gen_full TO '${fullParquetPath}' (FORMAT PARQUET);
+        COPY (SELECT * FROM tmp_gen_full WHERE date_ms >= ${tenYearDays[tenYearDays.length - 10]}) TO '${incParquetPath}' (FORMAT PARQUET);
+        COPY (
+          SELECT
+            '600519.SH' AS thscode,
+            '600519' AS ticker,
+            CAST(${splitDayMs} AS BIGINT) AS ex_date_ms,
+            0.0 AS dividend_per_share,
+            1.0 AS per_share_bonus,
+            0.0 AS allotment_ratio,
+            0.0 AS allotment_price,
+            'CNY' AS currency
+        ) TO '${adjParquetPath}' (FORMAT PARQUET);
+        DROP TABLE tmp_gen_full;
+      `);
+
+      // Serve Parquet downloads & trading calendar from a temporary file server
+      const dumpServer = http.createServer((req, res) => {
+        const u = new URL(req.url || '/', `http://127.0.0.1:${dumpPort}`);
+        const sendEnv = (data) => {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ code: 0, message: 'success', data }));
+        };
+        if (u.pathname === '/api/a-share/calendar/trading-days') {
+          return sendEnv({
+            timestamp: Date.now(),
+            item: tenYearDays.slice(-240).map((ms) => ({
+              date_ms: ms,
+              date: new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, ''),
+            })),
+          });
+        }
+        if (u.pathname.endsWith('/daily-k/download-url')) {
+          return sendEnv({
+            presigned_url: `http://127.0.0.1:${dumpPort}/files/full.parquet`,
+            presigned_url_expires_at: new Date(Date.now() + 300_000).toISOString(),
+          });
+        }
+        if (u.pathname.endsWith('/daily-k-10d/download-url')) {
+          return sendEnv({
+            presigned_url: `http://127.0.0.1:${dumpPort}/files/inc.parquet`,
+            presigned_url_expires_at: new Date(Date.now() + 300_000).toISOString(),
+          });
+        }
+        if (u.pathname.endsWith('/adjustment-factors/download-url')) {
+          return sendEnv({
+            presigned_url: `http://127.0.0.1:${dumpPort}/files/adj.parquet`,
+            presigned_url_expires_at: new Date(Date.now() + 300_000).toISOString(),
+          });
+        }
+        if (u.pathname.startsWith('/files/')) {
+          const fp = u.pathname.includes('full')
+            ? fullParquetPath
+            : u.pathname.includes('inc')
+              ? incParquetPath
+              : adjParquetPath;
+          const buf = fs.readFileSync(fp);
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(buf.byteLength),
+          });
+          return res.end(buf);
+        }
+        return sendEnv({ item: [] });
+      });
+      await new Promise((resolve) => dumpServer.listen(0, '127.0.0.1', resolve));
+      var dumpPort = dumpServer.address().port;
+      try {
+        pool.setBaseUrl(`http://127.0.0.1:${dumpPort}`);
+        // Trigger auto_kline_sync when DB only has 30 stocks (<1000) -> MUST auto-escalate to FULL 10Y daily-k + adjustment-factors!
+        await sync.startTask('auto_kline_sync');
+
+        // Also align quotes_snapshot for 600519.SH to post-split 1000 on 2026-12-30 to verify live quote candle tail append!
+        const nextTradingDayMs = baseEndMs + 86_400_000; // 2026-12-30 (Wednesday)
+        await db.upsertQuotesSnapshot(
+          [
+            {
+              thscode: '600519.SH',
+              ticker: '600519',
+              last_price: 1005.0,
+              price_change: 5.0,
+              price_change_ratio_pct: 0.5,
+              open_price: 1000.0,
+              high_price: 1008.0,
+              low_price: 998.0,
+              prev_price: 1000.0,
+              volume: 1800000,
+              turnover: 1809000000,
+            },
+          ],
+          nextTradingDayMs + 14 * 3600 * 1000,
+        );
+
+        const qfqBundle = await db.getStockDetailBundle('600519.SH', 'annual', 'forward', 3000);
+        const rawBundle = await db.getStockDetailBundle('600519.SH', 'annual', 'none', 3000);
+        const hfqBundle = await db.getStockDetailBundle('600519.SH', 'annual', 'backward', 3000);
+
+        // Must contain all 2,400 Parquet bars + 1 appended live quote bar = 2,401 bars reaching 2026-12-30, NEVER truncated at 500!
+        assert.equal(qfqBundle.klines.length, 2401, `Expected 2401 bars (2400 Parquet + 1 live quote), got ${qfqBundle.klines.length}`);
+        assert.equal(qfqBundle.klineMeta?.appendedLiveQuoteBar, true, 'Should append today live quote bar when newer than Parquet');
+        const lastKlineYmd = new Date(
+          qfqBundle.klines[qfqBundle.klines.length - 1].date_ms + 8 * 3600 * 1000,
+        )
+          .toISOString()
+          .slice(0, 10);
+        assert.equal(lastKlineYmd, '2026-12-30', `Latest K-line date must reach 2026-12-30, got ${lastKlineYmd}`);
+
+        // Verify unadjusted pre-split bar is 2000, while QFQ pre-split bar is smoothly scaled to 1000 (0% fake crash!)
+        assert.equal(rawBundle.klines[0].close_price, 2000);
+        assert.equal(qfqBundle.klines[0].close_price, 1000);
+        assert.equal(hfqBundle.klines[2399].close_price, 2000);
+        assert.equal(hfqBundle.klines[2400].close_price, 2010);
+        assert.ok(
+          Math.abs(qfqBundle.overview?.ret_20d ?? 999) < 0.01,
+          `Split-adjusted 20d return on daily_bars should be ~0%, got ${qfqBundle.overview?.ret_20d}`,
+        );
+        assert.ok(
+          Math.abs((qfqBundle.overview?.vwap_20d ?? 0) - 1000) < 0.01,
+          `Split-adjusted 20d VWAP should be ~1000, got ${qfqBundle.overview?.vwap_20d}`,
+        );
+        console.log('  ✓ 10-Year 2,401-bar continuity, live candle tail append, QFQ/HFQ split adjustment & Parquet gap auto-escalation verified');
+      } finally {
+        dumpServer.close();
+      }
+
+      // Restore 30-stock seeded universe for step 7 AI screening assertions
+      await engine.seedDemoUniverse(db);
+
       pool.removeAccount(mockAcc.id);
     } finally {
       mockThsServer.close();

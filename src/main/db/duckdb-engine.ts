@@ -8,11 +8,120 @@ import type {
   DbCoverageStats,
   FinancialIndicatorItem,
   IncomeStatementRow,
+  KlineAdjustMode,
   KlineBar,
   StockDetailBundle,
   StockFactorRow,
   StockSpecialSnapshot,
 } from '../../shared/types';
+
+const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
+const MS_PER_DAY = 86_400_000;
+
+export function toShanghaiMidnightMs(ms: number): number {
+  return Math.floor((ms + SHANGHAI_OFFSET_MS) / MS_PER_DAY) * MS_PER_DAY - SHANGHAI_OFFSET_MS;
+}
+
+function sqlShanghaiMidnightExpr(col: string): string {
+  return `(((CAST(${col} AS BIGINT) + 28800000) // 86400000) * 86400000 - 28800000)`;
+}
+
+function applyAdjustmentToBars(
+  rawBars: Array<KlineBar & { adjusted?: string | null }>,
+  events: Array<{
+    ex_date_ms: number;
+    dividend_per_share: number | null;
+    per_share_bonus: number | null;
+    allotment_ratio: number | null;
+    allotment_price: number | null;
+  }>,
+  mode: KlineAdjustMode,
+): KlineBar[] {
+  if (rawBars.length === 0) return [];
+  if (mode === 'none' || events.length === 0) {
+    return rawBars.map((b) => ({
+      date_ms: b.date_ms,
+      open_price: b.open_price,
+      high_price: b.high_price,
+      low_price: b.low_price,
+      close_price: b.close_price,
+      volume: b.volume,
+      turnover: b.turnover,
+    }));
+  }
+
+  // Official Hithink marketdb adjustment algorithm:
+  // ratio = (prev_close * (1 + s + r)) / (prev_close - d + r * p)
+  const n = rawBars.length;
+  const dayRatios = new Float64Array(n);
+  dayRatios.fill(1.0);
+
+  for (const ev of events) {
+    const exMs = toShanghaiMidnightMs(ev.ex_date_ms);
+    if (exMs <= rawBars[0].date_ms) continue;
+    // Binary search first trading bar with date_ms >= exMs
+    let lo = 1;
+    let hi = n - 1;
+    let effIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rawBars[mid].date_ms >= exMs) {
+        effIdx = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    if (effIdx <= 0) continue;
+    // Skip if legacy bar was already stored as forward-adjusted
+    if (rawBars[effIdx].adjusted === 'forward') continue;
+
+    const prevClose = rawBars[effIdx - 1].close_price;
+    const d = ev.dividend_per_share ?? 0;
+    const s = ev.per_share_bonus ?? 0;
+    const r = ev.allotment_ratio ?? 0;
+    const p = ev.allotment_price ?? 0;
+    const denom = prevClose - d + r * p;
+    if (prevClose > 0 && denom > 0) {
+      const ratio = (prevClose * (1 + s + r)) / denom;
+      if (Number.isFinite(ratio) && ratio > 0) {
+        dayRatios[effIdx] *= ratio;
+      }
+    }
+  }
+
+  const backward = new Float64Array(n);
+  backward[0] = 1.0;
+  for (let i = 1; i < n; i++) {
+    backward[i] = backward[i - 1] * dayRatios[i];
+  }
+  const lastBackward = backward[n - 1] > 0 ? backward[n - 1] : 1.0;
+
+  return rawBars.map((b, i) => {
+    if (b.adjusted === 'forward' && mode === 'forward') {
+      return {
+        date_ms: b.date_ms,
+        open_price: b.open_price,
+        high_price: b.high_price,
+        low_price: b.low_price,
+        close_price: b.close_price,
+        volume: b.volume,
+        turnover: b.turnover,
+      };
+    }
+    const factor = mode === 'forward' ? backward[i] / lastBackward : backward[i];
+    const scale = (px: number) => Number((px * factor).toFixed(px < 5 ? 3 : 2));
+    return {
+      date_ms: b.date_ms,
+      open_price: scale(b.open_price),
+      high_price: scale(b.high_price),
+      low_price: scale(b.low_price),
+      close_price: scale(b.close_price),
+      volume: b.volume,
+      turnover: b.turnover,
+    };
+  });
+}
 
 function toNum(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
@@ -1513,16 +1622,55 @@ export class FdcDuckDB {
     });
   }
 
+  /**
+   * Purges synthetic seed-demo rows before the first live HiThink sync so random-walk
+   * demo candles or statements never mix with real market records.
+   */
+  async purgeDemoDataIfActive(): Promise<boolean> {
+    const isDemo = (await this.getMeta('is_demo_data')) === 'true';
+    if (!isDemo) return false;
+    return this.enqueueWrite(async () => {
+      await this.exec(`
+        DELETE FROM daily_bars;
+        DELETE FROM adjustment_factors;
+        DELETE FROM quotes_snapshot;
+        DELETE FROM valuations;
+        DELETE FROM auction_snapshots;
+        DELETE FROM limit_pool_daily;
+        DELETE FROM dragon_tiger_latest;
+        DELETE FROM hot_rank_latest;
+        DELETE FROM stock_anomalies_latest;
+        DELETE FROM income_statements;
+        DELETE FROM balance_sheets;
+        DELETE FROM cash_flow_statements;
+        DELETE FROM financial_indicators;
+        DELETE FROM technical_factors;
+        DELETE FROM tickers;
+        INSERT OR REPLACE INTO meta_kv (k, v) VALUES ('is_demo_data', 'false');
+      `);
+      return true;
+    });
+  }
+
   async upsertDailyBars(
     thscode: string,
     bars: KlineBar[],
-    adjusted = 'forward',
+    adjusted = 'none',
   ): Promise<number> {
     if (bars.length === 0) return 0;
     return this.enqueueWrite(async () => {
+      const byDay = new Map<number, KlineBar>();
+      for (const b of bars) {
+        if (!Number.isFinite(b.date_ms)) continue;
+        byDay.set(toShanghaiMidnightMs(b.date_ms), b);
+      }
+      const normalizedBars = Array.from(byDay.entries()).map(([dayMs, b]) => ({
+        ...b,
+        date_ms: dayMs,
+      }));
       const chunkSize = 600;
-      for (let i = 0; i < bars.length; i += chunkSize) {
-        const slice = bars.slice(i, i + chunkSize);
+      for (let i = 0; i < normalizedBars.length; i += chunkSize) {
+        const slice = normalizedBars.slice(i, i + chunkSize);
         const values = slice
           .map(
             (b) =>
@@ -1539,54 +1687,143 @@ export class FdcDuckDB {
           VALUES ${values};
         `);
       }
-      return bars.length;
+      return normalizedBars.length;
     });
   }
 
-  async ingestParquetDailyBars(parquetFilePath: string): Promise<number> {
-    const normalized = parquetFilePath.replace(/\\/g, '/');
+  async upsertStockAdjustmentFactors(
+    thscode: string,
+    items: Array<{
+      ex_date_ms: number;
+      dividend_per_share?: number | null;
+      per_share_bonus?: number | null;
+      allotment_ratio?: number | null;
+      allotment_price?: number | null;
+    }>,
+  ): Promise<number> {
+    const cleanCode = thscode.toUpperCase();
     return this.enqueueWrite(async () => {
+      await this.exec(`DELETE FROM adjustment_factors WHERE thscode = ${sqlLiteral(cleanCode)};`);
+      if (items.length === 0) return 0;
+      const byDay = new Map<number, (typeof items)[number]>();
+      for (const it of items) {
+        if (Number.isFinite(it.ex_date_ms)) {
+          byDay.set(toShanghaiMidnightMs(it.ex_date_ms), it);
+        }
+      }
+      const deduped = Array.from(byDay.entries());
+      if (deduped.length === 0) return 0;
+      const values = deduped
+        .map(
+          ([dayMs, r]) =>
+            `(${sqlLiteral(cleanCode)}, ${dayMs}, ${sqlLiteral(
+              toNum(r.dividend_per_share) ?? 0,
+            )}, ${sqlLiteral(toNum(r.per_share_bonus) ?? 0)}, ${sqlLiteral(
+              toNum(r.allotment_ratio) ?? 0,
+            )}, ${sqlLiteral(toNum(r.allotment_price) ?? 0)})`,
+        )
+        .join(',');
+      await this.exec(`
+        INSERT OR REPLACE INTO adjustment_factors
+        (thscode, ex_date_ms, dividend_per_share, per_share_bonus, allotment_ratio, allotment_price)
+        VALUES ${values};
+      `);
+      return deduped.length;
+    });
+  }
+
+  async inspectParquetDailyWindow(parquetFilePath: string): Promise<{
+    rowCount: number;
+    minDateMs: number | null;
+    maxDateMs: number | null;
+  }> {
+    const normalized = parquetFilePath.replace(/\\/g, '/');
+    const dayExpr = sqlShanghaiMidnightExpr('date_ms');
+    const { rows } = await this.queryRows<{
+      cnt: number;
+      min_ms: number | null;
+      max_ms: number | null;
+    }>(`
+      SELECT
+        CAST(COUNT(*) AS DOUBLE) AS cnt,
+        CAST(MIN(${dayExpr}) AS DOUBLE) AS min_ms,
+        CAST(MAX(${dayExpr}) AS DOUBLE) AS max_ms
+      FROM read_parquet(${sqlLiteral(normalized)})
+      WHERE thscode IS NOT NULL AND date_ms IS NOT NULL
+    `);
+    const r = rows[0];
+    return {
+      rowCount: Number(r?.cnt ?? 0),
+      minDateMs: toNum(r?.min_ms),
+      maxDateMs: toNum(r?.max_ms),
+    };
+  }
+
+  async ingestParquetDailyBars(
+    parquetFilePath: string,
+    mode: 'full' | 'incremental' = 'full',
+  ): Promise<number> {
+    const normalized = parquetFilePath.replace(/\\/g, '/');
+    const dayExpr = sqlShanghaiMidnightExpr('date_ms');
+    const win = await this.inspectParquetDailyWindow(parquetFilePath);
+
+    return this.enqueueWrite(async () => {
+      if (win.minDateMs !== null && win.maxDateMs !== null) {
+        if (mode === 'full') {
+          // Full 10Y snapshot: wipe the entire daily_bars table first so zero leftover demo bars
+          // (even on today's date after is_demo_data flipped false) or mixed-adjusted rows can survive.
+          await this.exec(`DELETE FROM daily_bars;`);
+        } else {
+          // Incremental 10d window: mirror official marketdb parquet importer by replacing the exact date window cleanly.
+          await this.exec(`
+            DELETE FROM daily_bars
+            WHERE date_ms BETWEEN ${win.minDateMs} AND ${win.maxDateMs};
+          `);
+        }
+      }
+
       await this.exec(`
         INSERT OR REPLACE INTO daily_bars
         (thscode, date_ms, open_price, high_price, low_price, close_price, volume, turnover, adjusted)
         SELECT
-          thscode,
-          CAST(date_ms AS BIGINT) AS date_ms,
+          UPPER(TRIM(thscode)) AS thscode,
+          ${dayExpr} AS date_ms,
           CAST(open_price AS DOUBLE),
           CAST(high_price AS DOUBLE),
           CAST(low_price AS DOUBLE),
           CAST(close_price AS DOUBLE),
           CAST(volume AS DOUBLE),
           CAST(turnover AS DOUBLE),
-          COALESCE(adjusted, 'none')
+          'none' AS adjusted
         FROM read_parquet(${sqlLiteral(normalized)})
         WHERE thscode IS NOT NULL AND date_ms IS NOT NULL;
       `);
-      const { rows } = await this.queryRows<{ cnt: number }>(
-        `SELECT CAST(COUNT(*) AS DOUBLE) AS cnt FROM read_parquet(${sqlLiteral(normalized)})`,
-      );
-      return Number(rows[0]?.cnt ?? 0);
+      return win.rowCount;
     });
   }
 
   async ingestParquetAdjustmentFactors(parquetFilePath: string): Promise<number> {
     const normalized = parquetFilePath.replace(/\\/g, '/');
+    const exDayExpr = sqlShanghaiMidnightExpr('ex_date_ms');
     return this.enqueueWrite(async () => {
+      // Official marketdb contract: adjustment-factors dump is always a full snapshot;
+      // wipe previous events before inserting so upstream corrections stay deterministic.
+      await this.exec(`DELETE FROM adjustment_factors;`);
       await this.exec(`
         INSERT OR REPLACE INTO adjustment_factors
         (thscode, ex_date_ms, dividend_per_share, per_share_bonus, allotment_ratio, allotment_price)
         SELECT
-          thscode,
-          CAST(ex_date_ms AS BIGINT),
-          CAST(dividend_per_share AS DOUBLE),
-          CAST(per_share_bonus AS DOUBLE),
-          CAST(allotment_ratio AS DOUBLE),
-          CAST(allotment_price AS DOUBLE)
+          UPPER(TRIM(thscode)) AS thscode,
+          ${exDayExpr} AS ex_date_ms,
+          CAST(COALESCE(dividend_per_share, 0) AS DOUBLE),
+          CAST(COALESCE(per_share_bonus, 0) AS DOUBLE),
+          CAST(COALESCE(allotment_ratio, 0) AS DOUBLE),
+          CAST(COALESCE(allotment_price, 0) AS DOUBLE)
         FROM read_parquet(${sqlLiteral(normalized)})
         WHERE thscode IS NOT NULL AND ex_date_ms IS NOT NULL;
       `);
       const { rows } = await this.queryRows<{ cnt: number }>(
-        `SELECT CAST(COUNT(*) AS DOUBLE) AS cnt FROM read_parquet(${sqlLiteral(normalized)})`,
+        `SELECT CAST(COUNT(*) AS DOUBLE) AS cnt FROM adjustment_factors`,
       );
       return Number(rows[0]?.cnt ?? 0);
     });
@@ -1825,12 +2062,83 @@ export class FdcDuckDB {
             close_price,
             volume,
             turnover,
+            COALESCE(adjusted, 'none') AS adjusted,
             ROW_NUMBER() OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS rev_rn
           FROM daily_bars
           WHERE close_price IS NOT NULL AND close_price > 0
         ),
-        trimmed AS (
+        raw_trimmed AS (
           SELECT * FROM recent_bars WHERE rev_rn <= 265
+        ),
+        raw_with_prev AS (
+          SELECT
+            *,
+            LAG(close_price, 1) OVER (PARTITION BY thscode ORDER BY date_ms ASC) AS raw_prev_close,
+            LAG(date_ms, 1) OVER (PARTITION BY thscode ORDER BY date_ms ASC) AS prev_date_ms
+          FROM raw_trimmed
+        ),
+        bar_event_ratios AS (
+          SELECT
+            k.thscode,
+            k.date_ms,
+            EXP(SUM(LN(
+              (k.raw_prev_close * (1.0 + COALESCE(e.per_share_bonus, 0.0) + COALESCE(e.allotment_ratio, 0.0)))
+              / NULLIF(
+                  k.raw_prev_close - COALESCE(e.dividend_per_share, 0.0) + COALESCE(e.allotment_ratio, 0.0) * COALESCE(e.allotment_price, 0.0),
+                  0.0
+                )
+            ))) AS day_ratio
+          FROM raw_with_prev k
+          JOIN adjustment_factors e
+            ON e.thscode = k.thscode
+           AND e.ex_date_ms <= k.date_ms
+           AND k.prev_date_ms IS NOT NULL
+           AND e.ex_date_ms > k.prev_date_ms
+          WHERE k.adjusted <> 'forward'
+            AND k.raw_prev_close > 0
+            AND (k.raw_prev_close - COALESCE(e.dividend_per_share, 0.0) + COALESCE(e.allotment_ratio, 0.0) * COALESCE(e.allotment_price, 0.0)) > 0
+          GROUP BY k.thscode, k.date_ms
+        ),
+        backward_calc AS (
+          SELECT
+            k.*,
+            EXP(SUM(LN(COALESCE(r.day_ratio, 1.0))) OVER (
+              PARTITION BY k.thscode
+              ORDER BY k.date_ms ASC
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            )) AS bwd_factor
+          FROM raw_with_prev k
+          LEFT JOIN bar_event_ratios r ON r.thscode = k.thscode AND r.date_ms = k.date_ms
+        ),
+        qfq_norm AS (
+          SELECT
+            b.*,
+            b.bwd_factor / NULLIF(
+              LAST_VALUE(b.bwd_factor) OVER (
+                PARTITION BY b.thscode
+                ORDER BY b.date_ms ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+              ),
+              0.0
+            ) AS qfq_factor
+          FROM backward_calc b
+        ),
+        trimmed AS (
+          SELECT
+            thscode,
+            date_ms,
+            open_price * COALESCE(qfq_factor, 1.0) AS open_price,
+            high_price * COALESCE(qfq_factor, 1.0) AS high_price,
+            low_price * COALESCE(qfq_factor, 1.0) AS low_price,
+            close_price * COALESCE(qfq_factor, 1.0) AS close_price,
+            CASE
+              WHEN COALESCE(qfq_factor, 1.0) > 0
+              THEN volume / COALESCE(qfq_factor, 1.0)
+              ELSE volume
+            END AS volume,
+            turnover,
+            rev_rn
+          FROM qfq_norm
         ),
         step1 AS (
           SELECT
@@ -2031,13 +2339,35 @@ export class FdcDuckDB {
   async getCoverageStats(): Promise<DbCoverageStats> {
     const isDemo = (await this.getMeta('is_demo_data')) === 'true';
     const { rows } = await this.queryRows<Record<string, unknown>>(`
+      WITH bar_agg AS (
+        SELECT
+          COUNT(*) AS bar_cnt,
+          COUNT(DISTINCT thscode) AS bar_stocks,
+          MIN(date_ms) AS earliest_bar_ms,
+          MAX(date_ms) AS latest_bar_ms,
+          SUM(CASE WHEN COALESCE(adjusted, 'none') <> 'none' THEN 1 ELSE 0 END) AS mixed_adj_cnt
+        FROM daily_bars
+      ),
+      per_stock_max AS (
+        SELECT thscode, MAX(date_ms) AS max_ms
+        FROM daily_bars
+        GROUP BY thscode
+      )
       SELECT
         CAST((SELECT COUNT(*) FROM tickers) AS DOUBLE) AS ticker_cnt,
         CAST((SELECT COUNT(*) FROM quotes_snapshot) AS DOUBLE) AS quote_cnt,
         CAST((SELECT MAX(snapshot_ts) FROM quotes_snapshot) AS DOUBLE) AS latest_quote_ts,
-        CAST((SELECT COUNT(*) FROM daily_bars) AS DOUBLE) AS bar_cnt,
-        CAST((SELECT COUNT(DISTINCT thscode) FROM daily_bars) AS DOUBLE) AS bar_stocks,
-        CAST((SELECT MAX(date_ms) FROM daily_bars) AS DOUBLE) AS latest_bar_ms,
+        CAST((SELECT bar_cnt FROM bar_agg) AS DOUBLE) AS bar_cnt,
+        CAST((SELECT bar_stocks FROM bar_agg) AS DOUBLE) AS bar_stocks,
+        CAST((SELECT earliest_bar_ms FROM bar_agg) AS DOUBLE) AS earliest_bar_ms,
+        CAST((SELECT latest_bar_ms FROM bar_agg) AS DOUBLE) AS latest_bar_ms,
+        CAST((SELECT mixed_adj_cnt FROM bar_agg) AS DOUBLE) AS mixed_adj_cnt,
+        CAST((
+          SELECT COUNT(*)
+          FROM per_stock_max p, bar_agg b
+          WHERE b.latest_bar_ms IS NOT NULL AND p.max_ms >= (b.latest_bar_ms - 5 * 86400000)
+        ) AS DOUBLE) AS uptodate_stocks,
+        CAST((SELECT COUNT(*) FROM adjustment_factors) AS DOUBLE) AS adj_event_cnt,
         CAST((SELECT COUNT(*) FROM valuations) AS DOUBLE) AS val_cnt,
         CAST((SELECT COUNT(*) FROM income_statements) AS DOUBLE) AS inc_cnt,
         CAST((SELECT COUNT(*) FROM balance_sheets) AS DOUBLE) AS bal_cnt,
@@ -2051,6 +2381,8 @@ export class FdcDuckDB {
         CAST((SELECT COUNT(*) FROM ths_indices) AS DOUBLE) AS idx_cnt
     `);
     const r = rows[0] ?? {};
+    const dailyBarStocks = Number(r.bar_stocks ?? 0);
+    const upToDateBarStocks = Number(r.uptodate_stocks ?? 0);
     return {
       dbPath: this.dbPath,
       isDemoData: isDemo,
@@ -2058,8 +2390,13 @@ export class FdcDuckDB {
       quoteCount: Number(r.quote_cnt ?? 0),
       latestQuoteTimeMs: toNum(r.latest_quote_ts),
       dailyBarCount: Number(r.bar_cnt ?? 0),
-      dailyBarStocks: Number(r.bar_stocks ?? 0),
+      dailyBarStocks,
+      earliestBarDateMs: toNum(r.earliest_bar_ms),
       latestBarDateMs: toNum(r.latest_bar_ms),
+      upToDateBarStocks,
+      laggingBarStocks: Math.max(0, dailyBarStocks - upToDateBarStocks),
+      mixedAdjustBarCount: Number(r.mixed_adj_cnt ?? 0),
+      adjustmentEventCount: Number(r.adj_event_cnt ?? 0),
       valuationCount: Number(r.val_cnt ?? 0),
       incomeCount: Number(r.inc_cnt ?? 0),
       balanceCount: Number(r.bal_cnt ?? 0),
@@ -2222,26 +2559,64 @@ export class FdcDuckDB {
   async getStockDetailBundle(
     thscode: string,
     period: 'annual' | 'quarterly' = 'quarterly',
+    adjust: KlineAdjustMode = 'forward',
+    maxBars = 3000,
   ): Promise<StockDetailBundle> {
     const codeLit = sqlLiteral(thscode);
     const periodLit = sqlLiteral(period);
+    const safeLimit = Math.max(60, Math.min(6000, Math.floor(Number(maxBars) || 3000)));
 
-    const [ovRes, barRes, indRepRes, incRes, balRes, cfRes, specRes] = await Promise.all([
-      this.queryRows<Record<string, unknown>>(
-        `SELECT * FROM v_stock_factors WHERE thscode = ${codeLit} LIMIT 1`,
-      ),
-      this.queryRows<Record<string, unknown>>(`
-        SELECT
-          CAST(date_ms AS DOUBLE) AS date_ms,
-          open_price, high_price, low_price, close_price, volume, turnover
-        FROM daily_bars
-        WHERE thscode = ${codeLit}
-        ORDER BY date_ms ASC
-        LIMIT 500
-      `),
-      this.queryRows<{ report: string }>(
-        `SELECT MAX(report) AS report FROM financial_indicators WHERE thscode = ${codeLit}`,
-      ),
+    const [ovRes, barRes, barMetaRes, adjEventsRes, liveQuoteRes, indRepRes, incRes, balRes, cfRes, specRes] =
+      await Promise.all([
+        this.queryRows<Record<string, unknown>>(
+          `SELECT * FROM v_stock_factors WHERE thscode = ${codeLit} LIMIT 1`,
+        ),
+        // CRITICAL FIX: Select the MOST RECENT safeLimit bars (ORDER BY date_ms DESC LIMIT safeLimit)
+        // and then sort ascending for chart rendering, never truncating away recent years!
+        this.queryRows<Record<string, unknown>>(`
+          SELECT
+            CAST(date_ms AS DOUBLE) AS date_ms,
+            open_price, high_price, low_price, close_price, volume, turnover, adjusted
+          FROM (
+            SELECT
+              date_ms, open_price, high_price, low_price, close_price, volume, turnover, adjusted
+            FROM daily_bars
+            WHERE thscode = ${codeLit} AND close_price IS NOT NULL AND close_price > 0
+            ORDER BY date_ms DESC
+            LIMIT ${safeLimit}
+          ) recent_k
+          ORDER BY date_ms ASC
+        `),
+        this.queryRows<Record<string, unknown>>(`
+          SELECT
+            CAST(COUNT(*) AS DOUBLE) AS total_cnt,
+            CAST(MIN(date_ms) AS DOUBLE) AS min_ms,
+            CAST(MAX(date_ms) AS DOUBLE) AS max_ms
+          FROM daily_bars
+          WHERE thscode = ${codeLit} AND close_price IS NOT NULL AND close_price > 0
+        `),
+        this.queryRows<Record<string, unknown>>(`
+          SELECT
+            CAST(ex_date_ms AS DOUBLE) AS ex_date_ms,
+            dividend_per_share,
+            per_share_bonus,
+            allotment_ratio,
+            allotment_price
+          FROM adjustment_factors
+          WHERE thscode = ${codeLit}
+          ORDER BY ex_date_ms ASC
+        `),
+        this.queryRows<Record<string, unknown>>(`
+          SELECT
+            last_price, open_price, high_price, low_price, volume, turnover,
+            CAST(snapshot_ts AS DOUBLE) AS snapshot_ts
+          FROM quotes_snapshot
+          WHERE thscode = ${codeLit}
+          LIMIT 1
+        `),
+        this.queryRows<{ report: string }>(
+          `SELECT MAX(report) AS report FROM financial_indicators WHERE thscode = ${codeLit}`,
+        ),
       this.queryRows<Record<string, unknown>>(`
         SELECT
           fiscal_year, fiscal_period, CAST(period_end_ms AS DOUBLE) AS period_end_ms,
@@ -2352,17 +2727,79 @@ export class FdcDuckDB {
         }
       : null;
 
+    const rawBars: Array<KlineBar & { adjusted?: string | null }> = barRes.rows.map((b) => ({
+      date_ms: Number(b.date_ms),
+      open_price: Number(b.open_price ?? 0),
+      high_price: Number(b.high_price ?? 0),
+      low_price: Number(b.low_price ?? 0),
+      close_price: Number(b.close_price ?? 0),
+      volume: Number(b.volume ?? 0),
+      turnover: Number(b.turnover ?? 0),
+      adjusted: b.adjusted ? String(b.adjusted) : 'none',
+    }));
+
+    // If live quotes_snapshot has today's newer trading session candle not yet in nightly Parquet,
+    // append today's intraday/post-close bar seamlessly when local bars are within 12 calendar days.
+    let appendedLiveQuoteBar = false;
+    const lq = liveQuoteRes.rows[0];
+    if (lq && rawBars.length > 0) {
+      const snapTs = toNum(lq.snapshot_ts);
+      const qOpen = toNum(lq.open_price);
+      const qHigh = toNum(lq.high_price);
+      const qLow = toNum(lq.low_price);
+      const qClose = toNum(lq.last_price);
+      if (snapTs && qOpen && qOpen > 0 && qHigh && qHigh > 0 && qLow && qLow > 0 && qClose && qClose > 0) {
+        const quoteDayMs = toShanghaiMidnightMs(snapTs);
+        const lastBarMs = rawBars[rawBars.length - 1].date_ms;
+        const quoteDow = new Date(quoteDayMs + SHANGHAI_OFFSET_MS).getUTCDay();
+        if (
+          quoteDayMs > lastBarMs &&
+          quoteDayMs - lastBarMs <= 12 * MS_PER_DAY &&
+          quoteDow !== 0 &&
+          quoteDow !== 6
+        ) {
+          rawBars.push({
+            date_ms: quoteDayMs,
+            open_price: qOpen,
+            high_price: Math.max(qHigh, qOpen, qClose),
+            low_price: Math.min(qLow, qOpen, qClose),
+            close_price: qClose,
+            volume: toNum(lq.volume) ?? 0,
+            turnover: toNum(lq.turnover) ?? 0,
+            adjusted: 'none',
+          });
+          appendedLiveQuoteBar = true;
+        }
+      }
+    }
+
+    const adjEvents = adjEventsRes.rows.map((e) => ({
+      ex_date_ms: Number(e.ex_date_ms),
+      dividend_per_share: toNum(e.dividend_per_share),
+      per_share_bonus: toNum(e.per_share_bonus),
+      allotment_ratio: toNum(e.allotment_ratio),
+      allotment_price: toNum(e.allotment_price),
+    }));
+
+    const adjustedKlines = applyAdjustmentToBars(rawBars, adjEvents, adjust);
+    const metaRow = barMetaRes.rows[0] ?? {};
+    const earliestDateMs = toNum(metaRow.min_ms) ?? (adjustedKlines[0]?.date_ms ?? null);
+    const latestDateMs =
+      adjustedKlines.length > 0
+        ? adjustedKlines[adjustedKlines.length - 1].date_ms
+        : toNum(metaRow.max_ms);
+
     return {
       overview: ovRes.rows[0] ? FdcDuckDB.normalizeFactorRow(ovRes.rows[0]) : null,
-      klines: barRes.rows.map((b) => ({
-        date_ms: Number(b.date_ms),
-        open_price: Number(b.open_price ?? 0),
-        high_price: Number(b.high_price ?? 0),
-        low_price: Number(b.low_price ?? 0),
-        close_price: Number(b.close_price ?? 0),
-        volume: Number(b.volume ?? 0),
-        turnover: Number(b.turnover ?? 0),
-      })),
+      klines: adjustedKlines,
+      klineMeta: {
+        totalBarsInDb: Number(metaRow.total_cnt ?? 0),
+        earliestDateMs,
+        latestDateMs,
+        adjustApplied: adjust,
+        adjustmentEventsCount: adjEvents.length,
+        appendedLiveQuoteBar,
+      },
       indicators: {
         report: latestReport,
         items: indicatorItems,
