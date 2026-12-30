@@ -206,12 +206,12 @@ export class PluginRegistry {
               filterFormula: {
                 type: 'string',
                 description:
-                  '数学过滤表达式，例如 "pe_ttm > 0 and pe_ttm <= 28 and roe >= 14 and gross_margin >= 25"。支持字段: last_price, price_change_ratio_pct, turnover, ma5, ma20, ma60, ma20_bias_pct, ret_5d, ret_20d, ret_60d, volatility_20d, vol_ratio_5d, high_52w_pct, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, roe, deduct_roe, roa, gross_margin, net_margin, revenue_yoy, net_profit_yoy, debt_to_assets, current_ratio, net_profit_cash_content, ocf_to_revenue, rd_ratio_pct',
+                  '数学过滤表达式，例如 "close > vwap_20d and pe_ttm > 0 and pe_ttm <= 28 and roe >= 14"。支持字段包括: close, last_price, open_price, high_price, low_price, prev_price, vwap, vwap_5d, vwap_20d, vwap_60d, vwap_bias_pct, vwap20_bias_pct, amplitude_pct, close_position_pct, turnover, volume, float_market_cap, turnover_rate_pct, ma5, ma10, ma20, ma60, ma120, ma250, ma20_bias_pct, ret_5d, ret_10d, ret_20d, ret_60d, ret_120d, ret_250d, rsi_14, mfi_14, cmf_20d, atr_14, atr_pct, bb_width_pct, bb_pct_b, volatility_20d, max_drawdown_60d_pct, sharpe_60d, vol_ratio_5d, turnover_ma20, high_52w_pct, industry_change_pct, alpha_vs_industry_pct, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, ep_yield_pct, bp_yield_pct, peg_ratio, fcf_yield_pct, roe, deduct_roe, roa, gross_margin, net_margin, revenue_yoy, net_profit_yoy, debt_to_assets, current_ratio, net_profit_cash_content, ocf_to_revenue, fcf, ar_to_revenue_pct, rd_ratio_pct, auction_pct, auction_volume_ratio, is_limit_up, limit_up_days, seal_money, lhb_net_value, org_net_value, hot_rank',
               },
               scoreFormula: {
                 type: 'string',
                 description:
-                  '可选横截面综合打分公式，支持 rank_pct(x) 和 zscore(x)，例如 "40 * rank_pct(roe) + 30 * (1 - rank_pct(pe_ttm)) + 30 * rank_pct(ret_20d)"',
+                  '可选横截面综合打分公式，支持全市场 rank_pct(x)/zscore(x) 与同行业中性化 ind_rank_pct(x)/ind_zscore(x)，例如 "35 * ind_rank_pct(roe) + 30 * rank_pct(ep_yield_pct) + 35 * rank_pct(cmf_20d)"',
               },
               sortBy: {
                 type: 'string',
@@ -269,9 +269,15 @@ export class PluginRegistry {
                 name: r.name,
                 industry: r.industry,
                 model_score: r.model_score,
-                last_price: r.last_price,
+                close: r.close,
+                vwap: r.vwap !== null ? Number(r.vwap.toFixed(2)) : null,
+                vwap_20d: r.vwap_20d !== null ? Number(r.vwap_20d.toFixed(2)) : null,
                 change_pct: r.price_change_ratio_pct,
+                turnover_rate_pct:
+                  r.turnover_rate_pct !== null ? Number(r.turnover_rate_pct.toFixed(2)) : null,
                 ret_20d: r.ret_20d,
+                rsi_14: r.rsi_14 !== null ? Number(r.rsi_14.toFixed(1)) : null,
+                cmf_20d: r.cmf_20d !== null ? Number(r.cmf_20d.toFixed(3)) : null,
                 ma20_bias_pct: r.ma20_bias_pct !== null ? Number(r.ma20_bias_pct.toFixed(2)) : null,
                 pe_ttm: r.pe_ttm,
                 pb_mrq: r.pb_mrq,
@@ -282,6 +288,9 @@ export class PluginRegistry {
                 debt_to_assets: r.debt_to_assets,
                 net_profit_cash_content: r.net_profit_cash_content,
                 rd_ratio_pct: r.rd_ratio_pct !== null ? Number(r.rd_ratio_pct.toFixed(2)) : null,
+                limit_up_days: r.limit_up_days,
+                org_net_value: r.org_net_value,
+                hot_rank: r.hot_rank,
               })),
             };
           },
@@ -441,7 +450,7 @@ export class PluginRegistry {
         },
         {
           name: 'sync_live_stock_data',
-          description: '当某只目标股票本地缺少最新财报或K线、且同花顺账号池已配置可用账号时，即时从同花顺官方API拉取该股最新全套数据入库。',
+          description: '当某只目标股票本地缺少最新财报或K线、且同花顺账号池已配置可用账号时，即时从同花顺官方API拉取该股最新全套数据（含竞价流通市值、龙虎榜机构明细与异动解读）入库。',
           parametersSchema: {
             type: 'object',
             properties: {
@@ -463,7 +472,65 @@ export class PluginRegistry {
               ok: true,
               thscode: code,
               overview: bundle.overview,
+              special: bundle.special,
               klineBarsLoaded: bundle.klines.length,
+            };
+          },
+        },
+        {
+          name: 'query_market_special_overview',
+          description:
+            '查询本地数仓中已入库的公开特色盘面与板块情绪快照：涨停连板龙头、龙虎榜机构净买前排、同花顺热股榜/飙升榜以及领涨行业/概念指数（可选触发在线刷新）。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              refreshOnline: {
+                type: 'boolean',
+                description: '若同花顺账号池有在线可用Key，是否先从官方公开特色API刷新一次最新榜单',
+              },
+            },
+          },
+          execute: async (args) => {
+            if (args.refreshOnline && this.pool.hasUsableAccount() && !this.syncService.getActiveJob()) {
+              try {
+                await this.syncService.startTask('special_market_data');
+              } catch {
+                // fallback to cached DB snapshot
+              }
+            }
+            const [limitUps, lhbOrgs, hotStocks, topSectors, limitStatsRaw] = await Promise.all([
+              this.db.queryRows(
+                `SELECT l.thscode, t.name, l.continue_day_cnt, l.continue_day_text, l.seal_money, l.limit_time, l.limit_reason
+                 FROM limit_pool_daily l LEFT JOIN tickers t ON l.thscode = t.thscode
+                 WHERE l.is_limit_up = 1
+                 ORDER BY l.continue_day_cnt DESC, l.seal_money DESC NULLS LAST LIMIT 15`,
+              ),
+              this.db.queryRows(
+                `SELECT d.thscode, t.name, d.trade_date, d.lhb_net_value, d.org_net_value, d.hot_money_net_value, d.limit_reason
+                 FROM dragon_tiger_latest d LEFT JOIN tickers t ON d.thscode = t.thscode
+                 ORDER BY COALESCE(d.org_net_value, d.lhb_net_value, 0) DESC LIMIT 15`,
+              ),
+              this.db.queryRows(
+                `SELECT h.thscode, t.name, h.hot_rank, h.hot_rank_change, h.skyrocket_rank
+                 FROM hot_rank_latest h LEFT JOIN tickers t ON h.thscode = t.thscode
+                 ORDER BY COALESCE(h.hot_rank, 999) ASC LIMIT 15`,
+              ),
+              this.db.queryRows(
+                `SELECT index_code, name, tag, last_price, price_change_ratio_pct, turnover
+                 FROM ths_indices
+                 WHERE price_change_ratio_pct IS NOT NULL
+                 ORDER BY price_change_ratio_pct DESC LIMIT 15`,
+              ),
+              this.db.getMeta('latest_limit_up_statistics'),
+            ]);
+
+            return {
+              ok: true,
+              limitUpStatistics: limitStatsRaw ? JSON.parse(limitStatsRaw) : null,
+              limitUpLeaders: limitUps.rows,
+              dragonTigerOrgTop: lhbOrgs.rows,
+              hotRankTop: hotStocks.rows,
+              leadingIndices: topSectors.rows,
             };
           },
         },
@@ -654,19 +721,32 @@ export class PluginRegistry {
                 'pay_dividends_profits_interest_cash',
               ],
               daily_bars: ['thscode', 'date_ms', 'open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover'],
+              auction_snapshots: ['thscode', 'auction_price', 'auction_pct', 'auction_volume', 'auction_amount', 'auction_unmatched', 'auction_turnover_pct', 'auction_yesterday_ratio_pct', 'auction_volume_ratio', 'float_market_cap'],
+              limit_pool_daily: ['thscode', 'pool_status', 'is_limit_up', 'is_limit_down', 'is_limit_break', 'continue_day_cnt', 'seal_money', 'open_times', 'limit_time', 'limit_reason', 'turnover_ratio_pct'],
+              dragon_tiger_latest: ['thscode', 'trade_date', 'lhb_net_value', 'lhb_net_rate_pct', 'org_net_value', 'org_net_rate_pct', 'hot_money_net_value', 'limit_reason'],
+              hot_rank_latest: ['thscode', 'hot_rank', 'hot_heat', 'hot_rank_change', 'skyrocket_rank'],
+              ths_indices: ['index_code', 'name', 'tag', 'last_price', 'price_change_ratio_pct', 'turnover'],
             },
             formulaFunctions: [
               'abs(x)',
               'sqrt(x)',
               'ln(x)',
               'log10(x)',
+              'pow(x,y)',
+              'sign(x)',
               'min(a,b)',
               'max(a,b)',
               'clamp(x,lo,hi)',
+              'winsorize(x,lo,hi)',
+              'pct_diff(a,b)',
               'coalesce(x,fallback)',
+              'nullif(a,b)',
+              'isnull(x)',
               'if(cond,t,f)',
               'rank_pct(x)',
               'zscore(x)',
+              'ind_rank_pct(x)',
+              'ind_zscore(x)',
             ],
             installedSkills: this.skills.listSummaries().map((s) => ({
               name: s.name,

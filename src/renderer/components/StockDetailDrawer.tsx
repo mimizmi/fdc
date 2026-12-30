@@ -346,9 +346,51 @@ export const StockDetailDrawer: React.FC<Props> = ({
           </button>
         </div>
 
+        {/* Public Special-Data Highlight Badges (Limit Pool / Dragon-Tiger / Hot Rank / Anomaly) */}
+        {bundle?.special &&
+          (bundle.special.poolStatus ||
+            bundle.special.lhbNetValue !== null ||
+            bundle.special.hotRank !== null ||
+            bundle.special.anomalyTag) && (
+            <div className="flex flex-wrap gap-1.5 text-[11px] tabular-nums">
+              {bundle.special.poolStatus === 'limit_up' && (
+                <span className="px-2 py-0.5 rounded bg-rise-soft font-semibold">
+                  涨停 {bundle.special.continueDays ? `${bundle.special.continueDays}板` : ''}
+                  {bundle.special.sealMoney ? ` · 封单 ${fmtCnyAmount(bundle.special.sealMoney)}` : ''}
+                </span>
+              )}
+              {bundle.special.hotRank !== null && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-500 font-medium">
+                  同花顺热榜 #{bundle.special.hotRank}
+                </span>
+              )}
+              {bundle.special.orgNetValue !== null && (
+                <span
+                  className={`px-2 py-0.5 rounded border border-[var(--dsw-border)] ${priceColorClass(
+                    bundle.special.orgNetValue,
+                  )}`}
+                >
+                  龙虎榜机构净买 {fmtCnyAmount(bundle.special.orgNetValue)}
+                </span>
+              )}
+              {bundle.special.anomalyTag && (
+                <span
+                  className="px-2 py-0.5 rounded bg-[var(--dsw-brand-soft)] text-[var(--dsw-brand-text)]"
+                  title={bundle.special.anomalyReason ?? undefined}
+                >
+                  异动: {bundle.special.anomalyTag}
+                </span>
+              )}
+            </div>
+          )}
+
         {/* Core Snapshot Grid */}
         <div className="grid grid-cols-4 gap-2 tabular-nums">
           {[
+            { k: '当日 VWAP', v: fmtNum(ov?.vwap) },
+            { k: '20日 VWAP', v: fmtNum(ov?.vwap_20d) },
+            { k: '当日换手率', v: fmtNum(ov?.turnover_rate_pct, 2, '%') },
+            { k: '流通市值', v: fmtCnyAmount(ov?.float_market_cap) },
             { k: 'PE (TTM)', v: fmtNum(ov?.pe_ttm) },
             { k: 'PB (MRQ)', v: fmtNum(ov?.pb_mrq) },
             { k: 'PS (TTM)', v: fmtNum(ov?.ps_ttm) },
@@ -358,7 +400,7 @@ export const StockDetailDrawer: React.FC<Props> = ({
             { k: '营收同比', v: fmtSignedPct(ov?.revenue_yoy), colored: ov?.revenue_yoy },
             { k: '净利同比', v: fmtSignedPct(ov?.net_profit_yoy), colored: ov?.net_profit_yoy },
             { k: '20日动量', v: fmtSignedPct(ov?.ret_20d), colored: ov?.ret_20d },
-            { k: 'MA20 乖离', v: fmtSignedPct(ov?.ma20_bias_pct), colored: ov?.ma20_bias_pct },
+            { k: 'RSI(14) / CMF', v: `${fmtNum(ov?.rsi_14, 1)} / ${fmtNum(ov?.cmf_20d, 2)}` },
             { k: '资产负债率', v: fmtNum(ov?.debt_to_assets, 1, '%') },
             { k: '净利现金含量', v: fmtNum(ov?.net_profit_cash_content, 1, '%') },
           ].map((m) => (

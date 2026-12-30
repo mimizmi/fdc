@@ -82,17 +82,23 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class ThsAccountPool {
   private store: JsonStateStore<PersistedPoolState>;
   private secrets: SecretStore;
+  private baseUrl: string;
   private inFlightMap = new Map<string, number>();
   private recentTimestamps = new Map<string, number[]>();
   private rrCursor = 0;
 
-  constructor(dataDir: string, secrets: SecretStore) {
+  constructor(dataDir: string, secrets: SecretStore, baseUrl?: string) {
     this.secrets = secrets;
+    this.baseUrl = (baseUrl || process.env.HITHINK_BASE_URL || HITHINK_BASE_URL).replace(/\/+$/, '');
     this.store = new JsonStateStore<PersistedPoolState>(dataDir, 'ths-account-pool.json', {
       accounts: [],
       totalFailovers: 0,
     });
     this.refreshDailyCounters();
+  }
+
+  setBaseUrl(nextBaseUrl: string): void {
+    this.baseUrl = (nextBaseUrl || HITHINK_BASE_URL).replace(/\/+$/, '');
   }
 
   private secretKeyOf(accountId: string): string {
@@ -349,7 +355,7 @@ export class ThsAccountPool {
    */
   async request<T = unknown>(
     endpointPath: string,
-    query: Record<string, string | number | undefined | null> = {},
+    query: Record<string, string | number | boolean | undefined | null> = {},
     options: { signal?: AbortSignal; maxAttempts?: number } = {},
   ): Promise<T> {
     const maxAttempts = options.maxAttempts ?? 6;
@@ -529,12 +535,12 @@ export class ThsAccountPool {
   private async rawFetchWithKey<T>(
     apiKey: string,
     endpointPath: string,
-    query: Record<string, string | number | undefined | null>,
+    query: Record<string, string | number | boolean | undefined | null>,
     accountId: string,
     startedAt: number,
     signal?: AbortSignal,
   ): Promise<T> {
-    const url = new URL(endpointPath, HITHINK_BASE_URL);
+    const url = new URL(endpointPath, this.baseUrl);
     for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== null && v !== '') {
         url.searchParams.set(k, String(v));

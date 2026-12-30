@@ -19,29 +19,75 @@ const ALLOWED_FIELDS = new Set<string>([
   'prev_price',
   'pe_mrq',
   'operating_income',
+  'operating_profit',
   'parent_holder_net_profit',
   'research_and_development_expenses',
   'act_cash_flow_net',
+  'fcf',
+  'cash',
+  'accounts_receivable',
   'assets_total',
+  'total_debt',
   'holder_equity_total',
   'inventory_turnover',
+  'current_asset_turnover',
+  'ar_turnover',
   'cash_ratio',
   'assets_growth_yoy',
+  'auction_volume',
+  'auction_turnover_pct',
+  'max_seal_money',
+  'org_net_rate_pct',
+  'hot_heat',
+  'abnormal_monitor_type',
 ]);
 
 const FIELD_ALIASES: Record<string, string> = {
-  close: 'last_price',
-  price: 'last_price',
+  close_price: 'close',
+  price: 'close',
+  open: 'open_price',
+  high: 'high_price',
+  low: 'low_price',
+  prev_close: 'prev_price',
+  pre_close: 'prev_price',
+  vol: 'volume',
+  amount: 'turnover',
+  vwap5: 'vwap_5d',
+  vwap20: 'vwap_20d',
+  vwap60: 'vwap_60d',
+  vwap_bias: 'vwap_bias_pct',
+  vwap20_bias: 'vwap20_bias_pct',
+  amplitude: 'amplitude_pct',
+  turnover_rate: 'turnover_rate_pct',
+  turnover_ratio: 'turnover_rate_pct',
+  float_mv: 'float_market_cap',
+  mkt_cap: 'implied_market_cap',
+  market_cap: 'implied_market_cap',
+  rsi: 'rsi_14',
+  mfi: 'mfi_14',
+  cmf: 'cmf_20d',
+  atr: 'atr_14',
+  sharpe: 'sharpe_60d',
+  max_dd: 'max_drawdown_60d_pct',
   change_pct: 'price_change_ratio_pct',
+  pct_chg: 'price_change_ratio_pct',
+  ret_1d: 'price_change_ratio_pct',
   pe: 'pe_ttm',
   pb: 'pb_mrq',
   ps: 'ps_ttm',
   pcf: 'pcf_ttm',
+  ep: 'ep_yield_pct',
+  bp: 'bp_yield_pct',
+  peg: 'peg_ratio',
+  fcf_yield: 'fcf_yield_pct',
   debt_ratio: 'debt_to_assets',
   cash_content: 'net_profit_cash_content',
   rev_yoy: 'revenue_yoy',
   profit_yoy: 'net_profit_yoy',
   rd_ratio: 'rd_ratio_pct',
+  board_cnt: 'limit_up_days',
+  lhb_net: 'lhb_net_value',
+  org_net: 'org_net_value',
 };
 
 type Token =
@@ -311,8 +357,25 @@ function compileFunctionCall(name: string, args: string[], allowWindow: boolean)
       expectArgs(2);
       return `GREATEST(${args[0]}, ${args[1]})`;
     case 'clamp':
+    case 'winsorize':
       expectArgs(3);
       return `LEAST(GREATEST(${args[0]}, ${args[1]}), ${args[2]})`;
+    case 'pow':
+      expectArgs(2);
+      return `POWER(${args[0]}, ${args[1]})`;
+    case 'sign':
+      expectArgs(1);
+      return `SIGN(${args[0]})`;
+    case 'nullif':
+      expectArgs(2);
+      return `NULLIF(${args[0]}, ${args[1]})`;
+    case 'isnull':
+    case 'isnan':
+      expectArgs(1);
+      return `(${args[0]} IS NULL)`;
+    case 'pct_diff':
+      expectArgs(2);
+      return `(((${args[0]} - ${args[1]}) / NULLIF(${args[1]}, 0)) * 100.0)`;
     case 'coalesce':
       expectArgs(2);
       return `COALESCE(${args[0]}, ${args[1]})`;
@@ -331,6 +394,18 @@ function compileFunctionCall(name: string, args: string[], allowWindow: boolean)
       }
       expectArgs(1);
       return `COALESCE((${args[0]} - AVG(${args[0]}) OVER ()) / NULLIF(STDDEV_SAMP(${args[0]}) OVER (), 0), 0.0)`;
+    case 'ind_rank_pct':
+      if (!allowWindow) {
+        throw new Error('ind_rank_pct() 属于行业内横截面分位函数，请放在「综合打分公式 (Score DSL)」中使用');
+      }
+      expectArgs(1);
+      return `(CASE WHEN ${args[0]} IS NULL THEN 0.0 ELSE CUME_DIST() OVER (PARTITION BY COALESCE(industry, 'UNCLASSIFIED') ORDER BY ${args[0]} ASC NULLS FIRST) END)`;
+    case 'ind_zscore':
+      if (!allowWindow) {
+        throw new Error('ind_zscore() 属于行业内横截面标准化函数，请放在「综合打分公式 (Score DSL)」中使用');
+      }
+      expectArgs(1);
+      return `COALESCE((${args[0]} - AVG(${args[0]}) OVER (PARTITION BY COALESCE(industry, 'UNCLASSIFIED'))) / NULLIF(STDDEV_SAMP(${args[0]}) OVER (PARTITION BY COALESCE(industry, 'UNCLASSIFIED')), 0), 0.0)`;
     default:
       throw new Error(`不支持的数学函数 "${name}()"`);
   }
