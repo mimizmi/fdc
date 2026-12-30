@@ -66,6 +66,8 @@ jobs:
 
           Write-Host "Proceeding to build and publish FDC $tag"
           "should_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Setup pnpm
         if: steps.check.outputs.should_release == 'true'
