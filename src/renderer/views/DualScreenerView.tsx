@@ -741,16 +741,20 @@ export const DualScreenerView: React.FC<Props> = ({
 
                               {cond.valueType === 'field' && cond.operator !== 'between' ? (
                                 <select
-                                  value={cond.compareField || 'ma20'}
+                                  value={cond.compareField || 'vwap_20d'}
                                   onChange={(e) =>
                                     updateCondition(cond.id, { compareField: e.target.value })
                                   }
-                                  className="dsh-input !h-7 !px-2 !text-xs w-28"
+                                  className="dsh-input !h-7 !px-2 !text-xs w-32"
                                 >
-                                  {FACTOR_CATALOG.map((f) => (
-                                    <option key={f.field} value={f.field}>
-                                      {f.label}
-                                    </option>
+                                  {Object.entries(FACTOR_GROUPS).map(([grpKey, grpLabel]) => (
+                                    <optgroup key={grpKey} label={grpLabel}>
+                                      {FACTOR_CATALOG.filter((f) => f.group === grpKey).map((f) => (
+                                        <option key={f.field} value={f.field}>
+                                          {f.label}
+                                        </option>
+                                      ))}
+                                    </optgroup>
                                   ))}
                                 </select>
                               ) : (
@@ -812,7 +816,7 @@ export const DualScreenerView: React.FC<Props> = ({
                       rows={2}
                       value={req.filterFormula}
                       onChange={(e) => setReq((p) => ({ ...p, filterFormula: e.target.value }))}
-                      placeholder="例如: (pe_ttm / max(net_profit_yoy, 1)) <= 1.8 and last_price > ma20"
+                      placeholder="例如: close > vwap_20d and peg_ratio <= 1.8 and rsi_14 >= 45"
                       className="w-full p-2.5 rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] font-mono text-xs outline-none focus:border-[var(--dsw-brand)]"
                     />
                   </div>
@@ -823,24 +827,25 @@ export const DualScreenerView: React.FC<Props> = ({
                         3. 多因子横截面打分模型 (Composite Score DSL)
                       </span>
                       <span className="text-[11px] text-[var(--dsw-brand-text)]">
-                        支持 rank_pct(x) / zscore(x)
+                        支持 rank_pct / zscore / ind_rank_pct
                       </span>
                     </div>
                     <textarea
                       rows={3}
                       value={req.scoreFormula}
                       onChange={(e) => setReq((p) => ({ ...p, scoreFormula: e.target.value }))}
-                      placeholder="例如: 40 * rank_pct(roe) + 30 * (1 - rank_pct(pe_ttm)) + 30 * rank_pct(ret_20d)"
+                      placeholder="例如: 35 * ind_rank_pct(roe) + 30 * rank_pct(ep_yield_pct) + 35 * rank_pct(cmf_20d)"
                       className="w-full p-2.5 rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] font-mono text-xs outline-none focus:border-[var(--dsw-brand)]"
                     />
                     <div className="flex flex-wrap gap-1 mt-1.5">
                       {[
-                        'rank_pct(roe)',
-                        '1 - rank_pct(pe_ttm)',
+                        'ind_rank_pct(roe)',
+                        'rank_pct(ep_yield_pct)',
+                        'rank_pct(cmf_20d)',
+                        'rank_pct(vwap20_bias_pct)',
                         'zscore(net_profit_yoy)',
-                        'rank_pct(ret_20d)',
-                        'rank_pct(net_profit_cash_content)',
-                        'last_price > ma20',
+                        'rank_pct(sharpe_60d)',
+                        'close > vwap_20d',
                       ].map((snippet) => (
                         <button
                           key={snippet}
@@ -1344,13 +1349,14 @@ export const DualScreenerView: React.FC<Props> = ({
                     <tr>
                       <th className="py-2 px-3 text-left font-medium"># / 股票</th>
                       <th className="py-2 px-2 text-right font-medium">综合打分</th>
-                      <th className="py-2 px-2 text-right font-medium">最新价</th>
+                      <th className="py-2 px-2 text-right font-medium">收盘/最新</th>
                       <th className="py-2 px-2 text-right font-medium">涨跌幅</th>
+                      <th className="py-2 px-2 text-right font-medium">当日VWAP</th>
+                      <th className="py-2 px-2 text-right font-medium">换手率</th>
                       <th className="py-2 px-2 text-right font-medium">20日动量</th>
                       <th className="py-2 px-2 text-right font-medium">PE(TTM)</th>
                       <th className="py-2 px-2 text-right font-medium">ROE</th>
-                      <th className="py-2 px-2 text-right font-medium">净利同比</th>
-                      <th className="py-2 px-3 text-right font-medium">现金含量</th>
+                      <th className="py-2 px-3 text-right font-medium">净利同比</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1397,7 +1403,7 @@ export const DualScreenerView: React.FC<Props> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-2 text-right font-medium">
-                          {fmtNum(r.last_price)}
+                          {fmtNum(r.close ?? r.last_price)}
                         </td>
                         <td
                           className={`py-2.5 px-2 text-right font-medium ${priceColorClass(
@@ -1405,6 +1411,12 @@ export const DualScreenerView: React.FC<Props> = ({
                           )}`}
                         >
                           {fmtSignedPct(r.price_change_ratio_pct)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right text-[var(--dsw-label-secondary)]">
+                          {fmtNum(r.vwap)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right">
+                          {fmtNum(r.turnover_rate_pct, 2, '%')}
                         </td>
                         <td className={`py-2.5 px-2 text-right ${priceColorClass(r.ret_20d)}`}>
                           {fmtSignedPct(r.ret_20d)}
@@ -1414,14 +1426,11 @@ export const DualScreenerView: React.FC<Props> = ({
                           {fmtNum(r.roe, 1, '%')}
                         </td>
                         <td
-                          className={`py-2.5 px-2 text-right ${priceColorClass(
+                          className={`py-2.5 px-3 text-right ${priceColorClass(
                             r.net_profit_yoy,
                           )}`}
                         >
                           {fmtSignedPct(r.net_profit_yoy, 1)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          {fmtNum(r.net_profit_cash_content, 0, '%')}
                         </td>
                       </tr>
                     ))}

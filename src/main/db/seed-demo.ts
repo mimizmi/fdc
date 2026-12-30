@@ -86,7 +86,7 @@ function generateTradingDayTimestamps(count: number): number[] {
 }
 
 export async function seedDemoUniverse(db: FdcDuckDB): Promise<{ stocks: number; bars: number }> {
-  const tradingDays = generateTradingDayTimestamps(140);
+  const tradingDays = generateTradingDayTimestamps(260);
   let totalBars = 0;
 
   await db.upsertTickers(
@@ -102,6 +102,7 @@ export async function seedDemoUniverse(db: FdcDuckDB): Promise<{ stocks: number;
 
   const quoteRows: Parameters<FdcDuckDB['upsertQuotesSnapshot']>[0] = [];
   const valRows: Parameters<FdcDuckDB['upsertValuations']>[0] = [];
+  const auctionRows: Parameters<FdcDuckDB['upsertAuctionSnapshots']>[0] = [];
   const incomeRows: Parameters<FdcDuckDB['upsertIncomeStatements']>[0] = [];
   const balanceRows: Parameters<FdcDuckDB['upsertBalanceSheets']>[0] = [];
   const cashflowRows: Parameters<FdcDuckDB['upsertCashFlows']>[0] = [];
@@ -181,6 +182,24 @@ export async function seedDemoUniverse(db: FdcDuckDB): Promise<{ stocks: number;
       pb_mrq: s.pb,
       ps_ttm: s.ps,
       pcf_ttm: s.pe > 0 ? Number((s.pe * (100 / Math.max(40, s.cashContent))).toFixed(2)) : null,
+    });
+
+    const estFloatMarketCap = Math.round(Math.max(1.8e10, s.revBillions * 1e8 * Math.max(0.85, s.ps * 0.88)));
+    const aucPct = Number((((lastBar.open_price - prevBar.close_price) / prevBar.close_price) * 100).toFixed(2));
+    const aucVol = Math.round(lastBar.volume * (0.015 + rand() * 0.035));
+    const aucAmt = Math.round(aucVol * lastBar.open_price);
+    auctionRows.push({
+      thscode: s.thscode,
+      auction_price: lastBar.open_price,
+      auction_pct: aucPct,
+      auction_volume: aucVol,
+      auction_amount: aucAmt,
+      auction_unmatched: Math.round(aucVol * (rand() - 0.35) * 0.4),
+      auction_turnover_pct: Number(((aucAmt / estFloatMarketCap) * 100).toFixed(3)),
+      auction_yesterday_ratio_pct: Number(((aucVol / Math.max(1, prevBar.volume)) * 100).toFixed(2)),
+      auction_volume_ratio: Number((0.8 + rand() * 1.9).toFixed(2)),
+      pre_close_price: prevBar.close_price,
+      float_market_cap: estFloatMarketCap,
     });
 
     // 4 Annual + 4 Quarterly periods
@@ -378,11 +397,95 @@ export async function seedDemoUniverse(db: FdcDuckDB): Promise<{ stocks: number;
     ]);
   }
 
-  await db.upsertQuotesSnapshot(quoteRows, Date.now());
-  await db.upsertValuations(valRows, Date.now());
+  const nowTs = Date.now();
+  await db.upsertQuotesSnapshot(quoteRows, nowTs);
+  await db.upsertValuations(valRows, nowTs);
+  await db.upsertAuctionSnapshots(auctionRows, 'final', nowTs);
   await db.upsertIncomeStatements(incomeRows);
   await db.upsertBalanceSheets(balanceRows);
   await db.upsertCashFlows(cashflowRows);
+
+  // Seed public special-data samples (hot rank, dragon-tiger institution net buy, limit-up pool)
+  await db.replaceHotRankSnapshot(
+    DEMO_STOCKS.slice(0, 15).map((s, i) => ({
+      thscode: s.thscode,
+      rank: i + 1,
+      heat: String(1850000 - i * 82000),
+      rank_change: i % 3 === 0 ? 6 : i % 3 === 1 ? -2 : 3,
+      rank_trend: i % 3 === 1 ? 'down' : 'up',
+    })),
+    [
+      { thscode: '300308.SZ', rank: 1, heat: '1920000', rank_change: 18, rank_trend: 'up' },
+      { thscode: '688041.SH', rank: 3, heat: '1540000', rank_change: 14, rank_trend: 'up' },
+      { thscode: '300033.SZ', rank: 5, heat: '1410000', rank_change: 9, rank_trend: 'up' },
+    ],
+    nowTs,
+  );
+  await db.upsertDragonTigerItems(
+    new Date(tradingDays[tradingDays.length - 1] + 8 * 3600 * 1000).toISOString().slice(0, 10),
+    [
+      {
+        thscode: '300308.SZ',
+        net_value: 286500000,
+        net_rate: 0.084,
+        buy_value: 612000000,
+        sell_value: 325500000,
+        org_net_value: 194000000,
+        org_net_rate: 0.057,
+        org_buy_num: 4,
+        org_sell_num: 1,
+        hot_money_net_value: 92500000,
+        limit_reason: '800G/1.6T AI光模块景气超预期',
+        range_days: 1,
+      },
+      {
+        thscode: '002371.SZ',
+        net_value: 174200000,
+        net_rate: 0.062,
+        buy_value: 448000000,
+        sell_value: 273800000,
+        org_net_value: 158000000,
+        org_net_rate: 0.056,
+        org_buy_num: 3,
+        org_sell_num: 1,
+        hot_money_net_value: 16200000,
+        limit_reason: '半导体设备国产替代订单放量',
+        range_days: 1,
+      },
+      {
+        thscode: '300033.SZ',
+        net_value: 132000000,
+        net_rate: 0.051,
+        buy_value: 389000000,
+        sell_value: 257000000,
+        org_net_value: 68000000,
+        org_net_rate: 0.026,
+        org_buy_num: 2,
+        org_sell_num: 1,
+        hot_money_net_value: 64000000,
+        limit_reason: 'AI金融投研平台活跃度攀升',
+        range_days: 1,
+      },
+    ],
+    nowTs,
+    true,
+  );
+  await db.replaceLimitPoolSnapshot(
+    [
+      {
+        thscode: '300308.SZ',
+        pool_status: 'limit_up',
+        continue_day_cnt: 1,
+        continue_day_text: '首板',
+        seal_money: 168000000,
+        max_seal_money: 295000000,
+        limit_time: '10:18',
+        limit_reason: 'AI算力光模块',
+      },
+    ],
+    nowTs,
+  );
+
   await db.recomputeTechnicalFactors();
   await db.addBatchToWatchlist(['600519.SH', '300750.SZ', '300033.SZ', '300308.SZ', '002371.SZ']);
   await db.setMeta('is_demo_data', 'true');

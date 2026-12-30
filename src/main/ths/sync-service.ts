@@ -116,7 +116,10 @@ export class ThsSyncService {
 
     const titles: Record<SyncTaskKind, string> = {
       universe: '同步全 A 股代码表 (Meta Tickers)',
-      snapshots: '多账号并发刷新全市场实时行情与估值快照',
+      snapshots: '多账号并发刷新全市场实时行情、估值与竞价流通市值',
+      auction_snapshot: '全市场集合竞价与流通市值专项并发快照',
+      special_market_data: '同步全市场公开特色盘面数据 (涨跌停池/龙虎榜/热榜/异动)',
+      ths_indices_sectors: '同步同花顺行业与概念指数目录、行情及成分股归属',
       market_dump_10d: '极速增量同步全市场近 10 交易日日 K (Parquet Dump)',
       market_dump_full: '全量构建全市场 10 年日 K 历史库 (Parquet Dump)',
       adjustment_factors: '同步全市场除权除息复权事件库 (Parquet Dump)',
@@ -152,6 +155,15 @@ export class ThsSyncService {
         case 'snapshots':
           await this.runSnapshotsSync(signal);
           break;
+        case 'auction_snapshot':
+          await this.runAuctionSnapshotSync(signal);
+          break;
+        case 'special_market_data':
+          await this.runSpecialMarketDataSync(signal);
+          break;
+        case 'ths_indices_sectors':
+          await this.runThsIndicesSectorsSync(signal);
+          break;
         case 'market_dump_10d':
           await this.runMarketDumpSync('daily-k-10d', signal);
           break;
@@ -178,7 +190,7 @@ export class ThsSyncService {
           message: '采集并入库完成',
           finishedAt: Date.now(),
         },
-        `任务圆满完成，总耗时 ${((Date.now() - initial.startedAt) / 1000).toFixed(1)}s`,
+        `任务完成，总耗时 ${((Date.now() - initial.startedAt) / 1000).toFixed(1)}s`,
       );
       return this.activeJob.state;
     } catch (err) {
@@ -194,6 +206,20 @@ export class ThsSyncService {
       );
       throw err;
     }
+  }
+
+  private async ensureUniverseReady(signal: AbortSignal): Promise<string[]> {
+    const stats = await this.db.getCoverageStats();
+    if (stats.tickerCount < 100 || stats.isDemoData) {
+      this.emit({ message: '首次同步全市场代码表...' }, '代码表不足或处于演示样本状态，先同步官方全 A 代码表');
+      await this.runUniverseSync(signal);
+    }
+    const { rows } = await this.db.queryRows<{ thscode: string }>(
+      `SELECT thscode FROM tickers WHERE asset_type = 'a-share' ORDER BY thscode ASC`,
+    );
+    const allCodes = rows.map((r) => r.thscode);
+    if (allCodes.length === 0) throw new Error('本地代码表为空，请先同步代码表');
+    return allCodes;
   }
 
   private async runUniverseSync(signal: AbortSignal): Promise<void> {
@@ -231,25 +257,30 @@ export class ThsSyncService {
       if (items.length < pageSize) break;
       offset += pageSize;
     }
+
+    // Best-effort sync trading calendar window metadata
+    try {
+      const now = new Date();
+      const y = now.getFullYear();
+      const cal = await this.pool.request<{ item?: string[] }>(
+        '/api/a-share/calendar/trading-days',
+        { start_date: `${y}-01-01`, end_date: `${y}-12-31` },
+        { signal },
+      );
+      if (cal?.item?.length) {
+        await this.db.setMeta('trading_days_current_year', JSON.stringify(cal.item));
+      }
+    } catch {
+      // Optional calendar enrichment
+    }
   }
 
   private async runSnapshotsSync(signal: AbortSignal): Promise<void> {
-    // Ensure ticker universe exists first
-    const stats = await this.db.getCoverageStats();
-    if (stats.tickerCount < 100 || stats.isDemoData) {
-      this.emit({ message: '首次同步全市场代码表...' }, '代码表不足或处于演示样本状态，先同步官方全 A 代码表');
-      await this.runUniverseSync(signal);
-    }
+    const allCodes = await this.ensureUniverseReady(signal);
 
-    const { rows } = await this.db.queryRows<{ thscode: string }>(
-      `SELECT thscode FROM tickers WHERE asset_type = 'a-share' ORDER BY thscode ASC`,
-    );
-    const allCodes = rows.map((r) => r.thscode);
-    if (allCodes.length === 0) throw new Error('本地代码表为空，请先同步代码表');
-
-    // Chunk by 100 codes (max limit for /api/a-share/valuations/snapshot and batch /prices/snapshot)
+    // Chunk by 100 codes (max limit for /valuations/snapshot, /prices/snapshot, and /auction/snapshot)
     const chunks = chunkArray(allCodes, 100);
-    const totalUnits = chunks.length * 2;
+    const totalUnits = chunks.length * 3;
     let completed = 0;
     const concurrency = this.pool.getRecommendedConcurrency();
 
@@ -257,9 +288,9 @@ export class ThsSyncService {
       {
         completedUnits: 0,
         totalUnits,
-        message: `启动 ${concurrency} 并发通道采集 ${allCodes.length} 只股票行情与估值...`,
+        message: `启动 ${concurrency} 并发通道采集 ${allCodes.length} 只股票行情、估值与竞价流通市值...`,
       },
-      `共划分 ${chunks.length} 个分片（行情+估值共 ${totalUnits} 个请求单元），并发度=${concurrency}`,
+      `共划分 ${chunks.length} 个分片（行情+估值+竞价市值共 ${totalUnits} 个请求单元），并发度=${concurrency}`,
     );
 
     await runConcurrentPool(
@@ -314,14 +345,500 @@ export class ThsSyncService {
           await this.db.upsertValuations(valData.item, valData.timestamp);
         }
         completed++;
-        if (completed % 10 === 0 || completed === totalUnits) {
+
+        // 3. Public Call Auction snapshot (unlocks float_market_cap, real turnover_rate_pct & auction factors)
+        try {
+          const aucData = await this.pool.request<{
+            timestamp: number | null;
+            auction_phase?: string;
+            item: Array<{
+              thscode: string;
+              auction_price: number | null;
+              auction_pct: number | null;
+              auction_volume: number | null;
+              auction_amount: number | null;
+              auction_unmatched: number | null;
+              auction_turnover_pct: number | null;
+              auction_yesterday_ratio_pct: number | null;
+              auction_volume_ratio: number | null;
+              pre_close_price: number | null;
+              float_market_cap: number | null;
+            }>;
+          }>('/api/a-share/auction/snapshot', { thscodes: joined, stage: 'final' }, { signal });
+
+          if (aucData?.item?.length) {
+            await this.db.upsertAuctionSnapshots(
+              aucData.item,
+              aucData.auction_phase ?? 'final',
+              aucData.timestamp,
+            );
+          }
+        } catch {
+          // Non-fatal outside auction readiness window
+        }
+
+        completed++;
+        if (completed % 15 === 0 || completed === totalUnits) {
           this.emit(
             {
               completedUnits: completed,
               totalUnits,
               message: `并发入库进度 ${completed}/${totalUnits}`,
             },
-            `已落盘 ${completed}/${totalUnits} 批次行情与估值快照`,
+            `已落盘 ${completed}/${totalUnits} 批次行情、估值与竞价流通市值`,
+          );
+        } else {
+          this.emit({ completedUnits: completed, totalUnits });
+        }
+      },
+      signal,
+    );
+  }
+
+  private async runAuctionSnapshotSync(signal: AbortSignal): Promise<void> {
+    const allCodes = await this.ensureUniverseReady(signal);
+    const chunks = chunkArray(allCodes, 100);
+    const totalUnits = chunks.length + 1;
+    let completed = 0;
+    const concurrency = this.pool.getRecommendedConcurrency();
+
+    // Determine whether currently inside 09:15-09:26 Shanghai live auction window
+    const shNow = new Date(Date.now() + 8 * 3600 * 1000);
+    const hhmm = shNow.getUTCHours() * 100 + shNow.getUTCMinutes();
+    const stage = hhmm >= 915 && hhmm < 926 ? 'live' : 'final';
+
+    this.emit(
+      {
+        completedUnits: 0,
+        totalUnits,
+        message: `并发采集全市场 ${allCodes.length} 只股票集合竞价 (${stage}) 与流通市值...`,
+      },
+      `请求 /api/a-share/auction/snapshot (stage=${stage})，共 ${chunks.length} 批`,
+    );
+
+    await runConcurrentPool(
+      chunks,
+      concurrency,
+      async (codes) => {
+        const aucData = await this.pool.request<{
+          timestamp: number | null;
+          auction_phase?: string;
+          item: Array<{
+            thscode: string;
+            auction_price: number | null;
+            auction_pct: number | null;
+            auction_volume: number | null;
+            auction_amount: number | null;
+            auction_unmatched: number | null;
+            auction_turnover_pct: number | null;
+            auction_yesterday_ratio_pct: number | null;
+            auction_volume_ratio: number | null;
+            pre_close_price: number | null;
+            float_market_cap: number | null;
+          }>;
+        }>('/api/a-share/auction/snapshot', { thscodes: codes.join(','), stage }, { signal });
+
+        if (aucData?.item?.length) {
+          await this.db.upsertAuctionSnapshots(
+            aucData.item,
+            aucData.auction_phase ?? stage,
+            aucData.timestamp,
+          );
+        }
+        completed++;
+        this.emit({
+          completedUnits: completed,
+          totalUnits,
+          message: `集合竞价与流通市值入库进度 ${completed}/${totalUnits}`,
+        });
+      },
+      signal,
+    );
+
+    try {
+      const bench = await this.pool.request<Record<string, unknown>>(
+        '/api/a-share/auction/short-term-benchmark',
+        {},
+        { signal },
+      );
+      if (bench) {
+        await this.db.setMeta('latest_auction_benchmark', JSON.stringify(bench));
+      }
+    } catch {
+      // ignore if today is non-trading day
+    }
+    completed++;
+    this.emit({ completedUnits: totalUnits, totalUnits }, '已完成集合竞价快照与短线风向标基准同步');
+  }
+
+  /**
+   * Synchronizes all public A-share special-data endpoints:
+   * - limit-up-pool / limit-down-pool / limit-break-pool / limit-up-statistics / limit-up-ladder
+   * - dragon-tiger-list (all + org)
+   * - hot-stock-list + skyrocket-list
+   * - abnormal-monitor-list + anomaly-analysis-list + auction-stock-opportunities
+   */
+  private async runSpecialMarketDataSync(signal: AbortSignal): Promise<void> {
+    const totalUnits = 8;
+    let completed = 0;
+
+    // 1. Limit-Up / Limit-Down / Limit-Break Pools
+    this.emit({ completedUnits: completed, totalUnits, message: '正在拉取涨停、跌停与炸板股票池...' });
+    const limitRecords: Parameters<FdcDuckDB['replaceLimitPoolSnapshot']>[0] = [];
+    let limitTs: number | null = null;
+
+    const fetchPaginatedPool = async <T>(
+      endpoint: string,
+      sortField: string,
+      mapper: (item: T) => void,
+    ) => {
+      for (let page = 1; page <= 5; page++) {
+        try {
+          const res = await this.pool.request<{
+            timestamp?: number;
+            pagination?: { pages?: number; page?: number; total?: number };
+            item?: T[];
+          }>(
+            endpoint,
+            { page, size: 200, sort_field: sortField, sort_dir: 'desc' },
+            { signal },
+          );
+          if (res?.timestamp) limitTs = res.timestamp;
+          const list = res?.item ?? [];
+          for (const it of list) mapper(it);
+          const totalPages = res?.pagination?.pages ?? 1;
+          if (page >= totalPages || list.length < 200) break;
+        } catch {
+          break;
+        }
+      }
+    };
+
+    await fetchPaginatedPool<{
+      thscode: string;
+      continue_day_cnt?: number;
+      continue_day_text?: string;
+      seal_money?: number;
+      max_seal_money?: number;
+      limit_up_time?: string;
+      limit_up_reason?: string | null;
+    }>('/api/a-share/special-data/limit-up-pool', 'seal_money', (r) => {
+      limitRecords.push({
+        thscode: r.thscode,
+        pool_status: 'limit_up',
+        continue_day_cnt: r.continue_day_cnt ?? 1,
+        continue_day_text: r.continue_day_text ?? null,
+        seal_money: r.seal_money ?? null,
+        max_seal_money: r.max_seal_money ?? null,
+        limit_time: r.limit_up_time ?? null,
+        limit_reason: r.limit_up_reason ?? null,
+      });
+    });
+    completed++;
+    this.emit({ completedUnits: completed, totalUnits });
+
+    await fetchPaginatedPool<{
+      thscode: string;
+      last_limit_time?: string;
+      turnover_ratio_pct?: number;
+    }>('/api/a-share/special-data/limit-down-pool', 'last_limit_time', (r) => {
+      limitRecords.push({
+        thscode: r.thscode,
+        pool_status: 'limit_down',
+        continue_day_cnt: 0,
+        limit_time: r.last_limit_time ?? null,
+        turnover_ratio_pct: r.turnover_ratio_pct ?? null,
+      });
+    });
+
+    await fetchPaginatedPool<{
+      thscode: string;
+      open_times?: number;
+      turnover_ratio_pct?: number;
+    }>('/api/a-share/special-data/limit-break-pool', 'open_times', (r) => {
+      limitRecords.push({
+        thscode: r.thscode,
+        pool_status: 'limit_break',
+        continue_day_cnt: 0,
+        open_times: r.open_times ?? null,
+        turnover_ratio_pct: r.turnover_ratio_pct ?? null,
+      });
+    });
+
+    const savedLimitCnt = await this.db.replaceLimitPoolSnapshot(limitRecords, limitTs);
+    completed += 2;
+    this.emit(
+      { completedUnits: completed, totalUnits, message: `涨跌停与炸板池已入库 (${savedLimitCnt} 只)` },
+      `涨跌停/炸板池共入库 ${savedLimitCnt} 只股票`,
+    );
+
+    // 2. Limit-Up Statistics & 30-day Ladder
+    try {
+      const [statsRes, ladderRes] = await Promise.all([
+        this.pool
+          .request<Record<string, unknown>>('/api/a-share/special-data/limit-up-statistics', {}, { signal })
+          .catch(() => null),
+        this.pool
+          .request<Record<string, unknown>>('/api/a-share/special-data/limit-up-ladder', {}, { signal })
+          .catch(() => null),
+      ]);
+      if (statsRes) await this.db.setMeta('latest_limit_up_statistics', JSON.stringify(statsRes));
+      if (ladderRes) await this.db.setMeta('latest_limit_up_ladder', JSON.stringify(ladderRes));
+    } catch {
+      // ignore optional summary error
+    }
+    completed++;
+    this.emit({ completedUnits: completed, totalUnits, message: '正在同步公开龙虎榜席位与机构净买...' });
+
+    // 3. Dragon-Tiger List (all + org)
+    let savedLhbCnt = 0;
+    try {
+      const [lhbAll, lhbOrg] = await Promise.all([
+        this.pool
+          .request<{ timestamp?: number; trade_date?: string; stock_items?: any[] }>(
+            '/api/a-share/special-data/dragon-tiger-list',
+            { board_type: 'all' },
+            { signal },
+          )
+          .catch(() => null),
+        this.pool
+          .request<{ timestamp?: number; trade_date?: string; stock_items?: any[] }>(
+            '/api/a-share/special-data/dragon-tiger-list',
+            { board_type: 'org' },
+            { signal },
+          )
+          .catch(() => null),
+      ]);
+      const combined = [...(lhbAll?.stock_items ?? []), ...(lhbOrg?.stock_items ?? [])];
+      const tradeDate = lhbAll?.trade_date ?? lhbOrg?.trade_date ?? null;
+      savedLhbCnt = await this.db.upsertDragonTigerItems(
+        tradeDate,
+        combined,
+        lhbAll?.timestamp ?? lhbOrg?.timestamp ?? Date.now(),
+        true,
+      );
+    } catch {
+      // ignore
+    }
+    completed += 2;
+    this.emit(
+      { completedUnits: completed, totalUnits, message: '正在同步同花顺热股榜与热度飙升榜...' },
+      `龙虎榜及机构席位净买已入库 ${savedLhbCnt} 只股票`,
+    );
+
+    // 4. Hot Stock List & Skyrocket List
+    let savedHotCnt = 0;
+    try {
+      const [hotRes, skyRes] = await Promise.all([
+        this.pool
+          .request<{ timestamp?: number; item?: any[] }>(
+            '/api/a-share/special-data/hot-stock-list',
+            { period: 'day', limit: 100 },
+            { signal },
+          )
+          .catch(() => null),
+        this.pool
+          .request<{ timestamp?: number; item?: any[] }>(
+            '/api/a-share/special-data/skyrocket-list',
+            { period: 'day', limit: 100 },
+            { signal },
+          )
+          .catch(() => null),
+      ]);
+      savedHotCnt = await this.db.replaceHotRankSnapshot(
+        hotRes?.item ?? [],
+        skyRes?.item ?? [],
+        hotRes?.timestamp ?? skyRes?.timestamp ?? Date.now(),
+      );
+    } catch {
+      // ignore
+    }
+    completed++;
+    this.emit(
+      { completedUnits: completed, totalUnits, message: '正在同步盘面异动监控与竞价机会池...' },
+      `同花顺热股榜与飙升榜已入库 ${savedHotCnt} 只股票`,
+    );
+
+    // 5. Abnormal Monitor, Anomaly Analysis & Auction Opportunities
+    const anomalyRows: Parameters<FdcDuckDB['upsertStockAnomalies']>[0] = [];
+    const [abnMonitor, anomList, aucOpp] = await Promise.all([
+      this.pool
+        .request<{ item?: Array<{ thscode: string | null; monitor_type?: number; monitor_label?: string }> }>(
+          '/api/a-share/special-data/abnormal-monitor-list',
+          { state: 'current', page: 1, size: 30 },
+          { signal },
+        )
+        .catch(() => null),
+      this.pool
+        .request<{ item?: Array<{ thscode: string; tag_name?: string; analysis_content?: string }> }>(
+          '/api/a-share/special-data/anomaly-analysis-list',
+          {},
+          { signal },
+        )
+        .catch(() => null),
+      this.pool
+        .request<{
+          item?: Array<{ thscode: string; warn_name?: string | null; bid_change_ratio?: number | null }>;
+        }>(
+          '/api/a-share/special-data/auction-stock-opportunities',
+          { page: 1, size: 20, exclude_st: true },
+          { signal },
+        )
+        .catch(() => null),
+    ]);
+
+    for (const r of abnMonitor?.item ?? []) {
+      if (r.thscode) {
+        anomalyRows.push({
+          thscode: r.thscode,
+          abnormal_monitor_type: r.monitor_type ?? null,
+          abnormal_monitor_label: r.monitor_label ?? null,
+        });
+      }
+    }
+    for (const r of anomList?.item ?? []) {
+      if (r.thscode) {
+        anomalyRows.push({
+          thscode: r.thscode,
+          anomaly_tag: r.tag_name ?? null,
+          anomaly_reason: r.analysis_content ?? null,
+        });
+      }
+    }
+    for (const r of aucOpp?.item ?? []) {
+      if (r.thscode) {
+        anomalyRows.push({
+          thscode: r.thscode,
+          auction_warn_name: r.warn_name ?? null,
+          auction_bid_change_pct:
+            typeof r.bid_change_ratio === 'number' ? r.bid_change_ratio * 100.0 : null,
+        });
+      }
+    }
+    const savedAnomCnt = await this.db.upsertStockAnomalies(anomalyRows, Date.now(), true);
+    completed = totalUnits;
+    this.emit(
+      { completedUnits: totalUnits, totalUnits, message: '公开特色数据全部同步完成' },
+      `异动监控与竞价异动机会已入库 ${savedAnomCnt} 只股票`,
+    );
+  }
+
+  /**
+   * Synchronizes public Tonghuashun Indices (/api/a-share-index/*):
+   * - Industry, Concept, Region, and Featured index catalogs
+   * - Batch latest index quotes (/api/a-share-index/prices/snapshot)
+   * - Constituents for all Industry indices (/api/a-share-index/constituents/ths-stock-list)
+   *   which maps all A-share stocks to their official industry & industry daily return!
+   */
+  private async runThsIndicesSectorsSync(signal: AbortSignal): Promise<void> {
+    await this.ensureUniverseReady(signal);
+
+    const tags = ['industry', 'cn_concept', 'region', 'tszs'] as const;
+    const allIndices: Array<{ thscode: string; name: string; tag: string }> = [
+      { thscode: '000001.SH', name: '上证指数', tag: 'benchmark' },
+      { thscode: '399001.SZ', name: '深证成指', tag: 'benchmark' },
+      { thscode: '399006.SZ', name: '创业板指', tag: 'benchmark' },
+      { thscode: '000300.SH', name: '沪深300', tag: 'benchmark' },
+      { thscode: '000905.SH', name: '中证500', tag: 'benchmark' },
+      { thscode: '000852.SH', name: '中证1000', tag: 'benchmark' },
+    ];
+    await this.db.upsertThsIndices(
+      allIndices.map((x) => ({ thscode: x.thscode, name: x.name })),
+      'benchmark',
+    );
+
+    this.emit({ completedUnits: 0, totalUnits: 10, message: '正在拉取同花顺行业与概念指数目录...' });
+    for (const tag of tags) {
+      const cat = await this.pool.request<{
+        timestamp?: number;
+        item?: Array<{ thscode: string; name: string }>;
+      }>('/api/a-share-index/catalog/ths-index-list', { tag }, { signal });
+      const list = cat?.item ?? [];
+      if (list.length > 0) {
+        await this.db.upsertThsIndices(list, tag, cat?.timestamp);
+        for (const item of list) {
+          allIndices.push({ thscode: item.thscode, name: item.name, tag });
+        }
+      }
+    }
+
+    const industryIndices = allIndices.filter((x) => x.tag === 'industry');
+    const quoteChunks = chunkArray(
+      Array.from(new Set(allIndices.map((x) => x.thscode.toUpperCase()))),
+      80,
+    );
+    const totalUnits = quoteChunks.length + industryIndices.length;
+    let completed = 0;
+    const concurrency = this.pool.getRecommendedConcurrency();
+
+    this.emit(
+      {
+        completedUnits: 0,
+        totalUnits: Math.max(1, totalUnits),
+        message: `并发刷新 ${allIndices.length} 个指数行情与 ${industryIndices.length} 个行业板块成分股映射...`,
+      },
+      `已加载指数目录 ${allIndices.length} 个（其中同花顺行业板块 ${industryIndices.length} 个）`,
+    );
+
+    // 1. Batch index quotes
+    await runConcurrentPool(
+      quoteChunks,
+      concurrency,
+      async (codes) => {
+        try {
+          const snap = await this.pool.request<{
+            timestamp?: number;
+            item?: Array<{
+              thscode: string;
+              last_price: number;
+              price_change: number;
+              price_change_ratio_pct: number;
+              volume: number;
+              turnover: number;
+            }>;
+          }>('/api/a-share-index/prices/snapshot', { thscodes: codes.join(',') }, { signal });
+          if (snap?.item?.length) {
+            await this.db.upsertThsIndexQuotes(snap.item, snap.timestamp);
+          }
+        } catch {
+          // ignore unsupported code batch edge case
+        }
+        completed++;
+        this.emit({ completedUnits: completed, totalUnits });
+      },
+      signal,
+    );
+
+    // 2. Industry index constituents -> maps stocks to official industry & industry_change_pct
+    let mappedMembers = 0;
+    await runConcurrentPool(
+      industryIndices,
+      concurrency,
+      async (ind) => {
+        try {
+          const members = await this.pool.request<{
+            item?: Array<{ thscode: string; ticker: string; name: string }>;
+          }>('/api/a-share-index/constituents/ths-stock-list', { thscode: ind.thscode }, { signal });
+          if (members?.item?.length) {
+            mappedMembers += await this.db.replaceThsIndexConstituents(
+              ind.thscode,
+              ind.name,
+              'industry',
+              members.item,
+            );
+          }
+        } catch {
+          // keep going on partial constituent errors
+        }
+        completed++;
+        if (completed % 15 === 0 || completed === totalUnits) {
+          this.emit(
+            {
+              completedUnits: completed,
+              totalUnits,
+              message: `行业成分股归属同步进度 ${completed}/${totalUnits}`,
+            },
+            `已关联 ${mappedMembers} 条行业成分股归属记录`,
           );
         } else {
           this.emit({ completedUnits: completed, totalUnits });
@@ -377,8 +894,8 @@ export class ThsSyncService {
       } else {
         const rows = await this.db.ingestParquetDailyBars(tmpFile);
         this.emit(
-          { completedUnits: 92, totalUnits: 100, percent: 92, message: '正在向量化重算全市场均线与动量技术因子...' },
-          `成功入库 ${rows.toLocaleString()} 行日 K 线，开始重算 MA5/10/20/60、20日动量与波动率`,
+          { completedUnits: 92, totalUnits: 100, percent: 92, message: '正在向量化重算全市场均线、VWAP、RSI/CMF/MFI 与动量因子...' },
+          `成功入库 ${rows.toLocaleString()} 行日 K 线，开始重算全市场多周期 VWAP、均线、震荡与风险因子`,
         );
         await this.db.recomputeTechnicalFactors();
       }
@@ -487,7 +1004,6 @@ export class ThsSyncService {
             await this.db.upsertFinancialIndicators(code, indData.report || report, indData.abilities);
           }
         } catch {
-          // If current report quarter is not yet disclosed for this stock, fallback one quarter back
           const [yrStr, qStr] = report.split('-');
           const yr = Number(yrStr);
           const q = Number(qStr);
@@ -528,53 +1044,88 @@ export class ThsSyncService {
   }
 
   /**
-   * Instant live deep sync for a single stock across Quote + Valuation + 1.5Y Forward Daily K + 3 Statements + Indicators.
+   * Instant live deep sync for a single stock across Quote + Valuation + Auction/MarketCap +
+   * 1.5Y Forward Daily K + 3 Statements + 24 Indicators + Institution Dragon-Tiger + Anomaly Analysis.
    */
   async syncSingleStockDeep(thscode: string, signal?: AbortSignal): Promise<void> {
     const endMs = Date.now();
     const startMs = endMs - 450 * 24 * 3600 * 1000;
     const report = guessLatestReportPeriod();
 
-    const [quoteRes, valRes, klineRes, incQ, incA, balQ, cfQ] = await Promise.all([
-      this.pool.request<{ timestamp: number | null; item: any[] }>(
-        '/api/a-share/prices/snapshot',
-        { thscodes: thscode },
-        { signal },
-      ),
-      this.pool.request<{ timestamp: number | null; item: any[] }>(
-        '/api/a-share/valuations/snapshot',
-        { thscodes: thscode },
-        { signal },
-      ),
-      this.pool.request<{ item: Array<{ thscode: string; item: KlineBar[] }> }>(
-        '/api/a-share/prices/historical-batch',
-        { thscodes: thscode, interval: '1d', start: startMs, end: endMs, adjust: 'forward' },
-        { signal },
-      ),
-      this.pool.request<{ item: any[] }>(
-        '/api/a-share/financials/income-statements',
-        { thscode, period: 'quarterly', limit: 8 },
-        { signal },
-      ),
-      this.pool.request<{ item: any[] }>(
-        '/api/a-share/financials/income-statements',
-        { thscode, period: 'annual', limit: 5 },
-        { signal },
-      ),
-      this.pool.request<{ item: any[] }>(
-        '/api/a-share/financials/balance-sheets',
-        { thscode, period: 'quarterly', limit: 8 },
-        { signal },
-      ),
-      this.pool.request<{ item: any[] }>(
-        '/api/a-share/financials/cash-flow-statements',
-        { thscode, period: 'quarterly', limit: 8 },
-        { signal },
-      ),
-    ]);
+    const [quoteRes, valRes, aucRes, klineRes, incQ, incA, balQ, cfQ, lhbInstRes, anomRes] =
+      await Promise.all([
+        this.pool.request<{ timestamp: number | null; item: any[] }>(
+          '/api/a-share/prices/snapshot',
+          { thscodes: thscode },
+          { signal },
+        ),
+        this.pool.request<{ timestamp: number | null; item: any[] }>(
+          '/api/a-share/valuations/snapshot',
+          { thscodes: thscode },
+          { signal },
+        ),
+        this.pool
+          .request<{ timestamp: number | null; auction_phase?: string; item: any[] }>(
+            '/api/a-share/auction/snapshot',
+            { thscodes: thscode, stage: 'final' },
+            { signal },
+          )
+          .catch(() => null),
+        this.pool.request<{ item: Array<{ thscode: string; item: KlineBar[] }> }>(
+          '/api/a-share/prices/historical-batch',
+          { thscodes: thscode, interval: '1d', start: startMs, end: endMs, adjust: 'forward' },
+          { signal },
+        ),
+        this.pool.request<{ item: any[] }>(
+          '/api/a-share/financials/income-statements',
+          { thscode, period: 'quarterly', limit: 8 },
+          { signal },
+        ),
+        this.pool.request<{ item: any[] }>(
+          '/api/a-share/financials/income-statements',
+          { thscode, period: 'annual', limit: 5 },
+          { signal },
+        ),
+        this.pool.request<{ item: any[] }>(
+          '/api/a-share/financials/balance-sheets',
+          { thscode, period: 'quarterly', limit: 8 },
+          { signal },
+        ),
+        this.pool.request<{ item: any[] }>(
+          '/api/a-share/financials/cash-flow-statements',
+          { thscode, period: 'quarterly', limit: 8 },
+          { signal },
+        ),
+        this.pool
+          .request<{
+            trade_date?: string;
+            item?: Array<{
+              range_days?: number;
+              org_buy_value?: number | null;
+              org_sell_value?: number | null;
+              org_net_value?: number | null;
+              org_buy_num?: number | null;
+              org_sell_num?: number | null;
+              org_net_rate?: number | null;
+            }>;
+          }>('/api/a-share/special-data/dragon-tiger-stock-institution', { thscode }, { signal })
+          .catch(() => null),
+        this.pool
+          .request<{
+            item?: Array<{ thscode: string; tag_name?: string; analysis_content?: string }>;
+          }>('/api/a-share/special-data/anomaly-analysis-stock', { thscodes: thscode }, { signal })
+          .catch(() => null),
+      ]);
 
     if (quoteRes?.item?.length) await this.db.upsertQuotesSnapshot(quoteRes.item, quoteRes.timestamp);
     if (valRes?.item?.length) await this.db.upsertValuations(valRes.item, valRes.timestamp);
+    if (aucRes?.item?.length) {
+      await this.db.upsertAuctionSnapshots(
+        aucRes.item,
+        aucRes.auction_phase ?? 'final',
+        aucRes.timestamp,
+      );
+    }
 
     const klineGroup = klineRes?.item?.find((g) => g.thscode === thscode);
     if (klineGroup?.item?.length) {
@@ -595,7 +1146,31 @@ export class ThsSyncService {
       await this.db.upsertCashFlows(cfQ.item.map((r) => ({ ...r, thscode, period: 'quarterly' })));
     }
 
-    // Fetch latest disclosed financial indicators (trying latest report, then previous quarter)
+    if (lhbInstRes?.item?.length) {
+      const preferred =
+        lhbInstRes.item.find((x) => x.range_days === 1) ?? lhbInstRes.item[0];
+      await this.db.upsertDragonTigerItems(lhbInstRes.trade_date ?? null, [
+        {
+          thscode,
+          org_net_value: preferred.org_net_value ?? null,
+          org_net_rate: preferred.org_net_rate ?? null,
+          org_buy_num: preferred.org_buy_num ?? null,
+          org_sell_num: preferred.org_sell_num ?? null,
+          range_days: preferred.range_days ?? 1,
+        },
+      ]);
+    }
+
+    if (anomRes?.item?.length) {
+      await this.db.upsertStockAnomalies(
+        anomRes.item.map((x) => ({
+          thscode: x.thscode || thscode,
+          anomaly_tag: x.tag_name ?? null,
+          anomaly_reason: x.analysis_content ?? null,
+        })),
+      );
+    }
+
     const [yrStr, qStr] = report.split('-');
     const prevReport = Number(qStr) > 1 ? `${yrStr}-${Number(qStr) - 1}` : `${Number(yrStr) - 1}-4`;
     for (const candidateReport of [report, prevReport]) {

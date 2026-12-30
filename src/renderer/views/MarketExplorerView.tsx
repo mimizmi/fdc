@@ -32,7 +32,7 @@ interface Props {
   initialFilterLabel?: string | null;
 }
 
-type LensMode = 'overview' | 'valuation' | 'momentum' | 'cashflow';
+type LensMode = 'overview' | 'vwap_special' | 'valuation' | 'momentum' | 'cashflow';
 
 export const MarketExplorerView: React.FC<Props> = ({
   selectedStock,
@@ -312,9 +312,10 @@ export const MarketExplorerView: React.FC<Props> = ({
           <div className="flex items-center rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] p-0.5 text-xs">
             {(
               [
-                { id: 'overview', label: '全景综合视角' },
+                { id: 'overview', label: '全景综合' },
+                { id: 'vwap_special', label: 'VWAP·换手·龙虎热榜' },
                 { id: 'valuation', label: '估值与盈利' },
-                { id: 'momentum', label: '均线与动量' },
+                { id: 'momentum', label: '均线与技术震荡' },
                 { id: 'cashflow', label: '财务与现金流' },
               ] as const
             ).map((l) => (
@@ -374,6 +375,18 @@ export const MarketExplorerView: React.FC<Props> = ({
                   </>
                 )}
 
+                {lens === 'vwap_special' && (
+                  <>
+                    <SortHeader label="当日VWAP" col="vwap" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="20日VWAP" col="vwap_20d" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="换手率" col="turnover_rate_pct" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="流通市值" col="float_market_cap" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="CMF(20)" col="cmf_20d" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="机构净买" col="org_net_value" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="热股排名" col="hot_rank" current={sortBy} onSort={handleSort} />
+                  </>
+                )}
+
                 {lens === 'valuation' && (
                   <>
                     <SortHeader label="PE(TTM)" col="pe_ttm" current={sortBy} onSort={handleSort} />
@@ -390,7 +403,6 @@ export const MarketExplorerView: React.FC<Props> = ({
                   <>
                     <SortHeader label="5日涨跌" col="ret_5d" current={sortBy} onSort={handleSort} />
                     <SortHeader label="20日动量" col="ret_20d" current={sortBy} onSort={handleSort} />
-                    <SortHeader label="60日趋势" col="ret_60d" current={sortBy} onSort={handleSort} />
                     <SortHeader label="MA20" col="ma20" current={sortBy} onSort={handleSort} />
                     <SortHeader
                       label="MA20乖离"
@@ -398,7 +410,8 @@ export const MarketExplorerView: React.FC<Props> = ({
                       current={sortBy}
                       onSort={handleSort}
                     />
-                    <SortHeader label="5日量比" col="vol_ratio_5d" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="RSI(14)" col="rsi_14" current={sortBy} onSort={handleSort} />
+                    <SortHeader label="60日夏普" col="sharpe_60d" current={sortBy} onSort={handleSort} />
                     <SortHeader
                       label="距年高点"
                       col="high_52w_pct"
@@ -527,6 +540,24 @@ export const MarketExplorerView: React.FC<Props> = ({
                       </>
                     )}
 
+                    {lens === 'vwap_special' && (
+                      <>
+                        <td className="py-2.5 px-3 text-right">{fmtNum(r.vwap)}</td>
+                        <td className="py-2.5 px-3 text-right">{fmtNum(r.vwap_20d)}</td>
+                        <td className="py-2.5 px-3 text-right">{fmtNum(r.turnover_rate_pct, 2, '%')}</td>
+                        <td className="py-2.5 px-3 text-right">{fmtCnyAmount(r.float_market_cap)}</td>
+                        <td className={`py-2.5 px-3 text-right ${priceColorClass(r.cmf_20d)}`}>
+                          {fmtNum(r.cmf_20d, 2)}
+                        </td>
+                        <td className={`py-2.5 px-3 text-right ${priceColorClass(r.org_net_value)}`}>
+                          {fmtCnyAmount(r.org_net_value)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          {r.hot_rank !== null ? `#${r.hot_rank}` : '--'}
+                        </td>
+                      </>
+                    )}
+
                     {lens === 'valuation' && (
                       <>
                         <td className="py-2.5 px-3 text-right">{fmtNum(r.pe_ttm, 1)}</td>
@@ -547,14 +578,12 @@ export const MarketExplorerView: React.FC<Props> = ({
                         <td className={`py-2.5 px-3 text-right font-medium ${priceColorClass(r.ret_20d)}`}>
                           {fmtSignedPct(r.ret_20d)}
                         </td>
-                        <td className={`py-2.5 px-3 text-right ${priceColorClass(r.ret_60d)}`}>
-                          {fmtSignedPct(r.ret_60d)}
-                        </td>
                         <td className="py-2.5 px-3 text-right">{fmtNum(r.ma20)}</td>
                         <td className={`py-2.5 px-3 text-right ${priceColorClass(r.ma20_bias_pct)}`}>
                           {fmtSignedPct(r.ma20_bias_pct)}
                         </td>
-                        <td className="py-2.5 px-3 text-right">{fmtNum(r.vol_ratio_5d, 2, 'x')}</td>
+                        <td className="py-2.5 px-3 text-right">{fmtNum(r.rsi_14, 1)}</td>
+                        <td className="py-2.5 px-3 text-right">{fmtNum(r.sharpe_60d, 2)}</td>
                         <td className="py-2.5 px-3 text-right">{fmtNum(r.high_52w_pct, 1, '%')}</td>
                       </>
                     )}

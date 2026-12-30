@@ -136,16 +136,43 @@ async function main() {
     const detail = await db.getStockDetailBundle('600519.SH', 'annual');
     assert.equal(detail.overview?.name, '贵州茅台');
     assert.equal(detail.indicators.items.length, 24);
-    console.log('  ✓ DuckDB warehouse & 24-indicator StockDetailBundle verified');
+    assert.ok(detail.overview?.close && detail.overview.close > 0, 'close must be projected');
+    assert.ok(detail.overview?.vwap && detail.overview.vwap > 0, 'daily vwap must be computed');
+    assert.ok(detail.overview?.vwap_20d && detail.overview.vwap_20d > 0, 'vwap_20d must be computed');
+    assert.ok(detail.overview?.turnover_rate_pct && detail.overview.turnover_rate_pct > 0, 'turnover_rate_pct must be computed');
+    assert.ok(detail.overview?.rsi_14 !== null && detail.overview?.cmf_20d !== null, 'RSI-14 & CMF-20 must be computed');
+    assert.ok(detail.overview?.earned_interest_multiple !== null, 'all 24 official indicators must project into v_stock_factors');
+    console.log('  ✓ DuckDB warehouse, VWAP/RSI/CMF/TurnoverRate & 24-indicator StockDetailBundle verified');
 
-    // 2. Math Screener Engine (including thscodes filter for Explorer AI pool push)
-    console.log('[2/8] Testing Non-AI Mathematical Screener Engine & thscodes subset filter...');
+    // 2. Math Screener Engine (including all 7 models, new VWAP/close/industry-neutral functions & thscodes filter)
+    console.log('[2/8] Testing Non-AI Mathematical Screener Engine & expanded quant DSL...');
     const math = new engine.MathScreenerEngine(db, tmpDir);
+    assert.ok(math.listModels().length >= 7, 'Should expose 7 built-in quantitative models');
     for (const m of math.listModels()) {
       const res = await math.execute(m.request);
       assert.equal(res.ok, true, `Model ${m.name} failed: ${res.error}`);
-      assert.ok(res.rows.length > 0);
+      assert.ok(res.rows.length > 0, `Model ${m.name} matched 0 rows`);
     }
+
+    // Verify close, vwap, vwap20, turnover_rate, ep, fcf, ind_rank_pct, ind_zscore, winsorize, pct_diff
+    const quantDslRes = await math.execute({
+      mode: 'hybrid',
+      logic: 'AND',
+      conditions: [
+        { id: 'qc1', enabled: true, field: 'close', operator: '>', valueType: 'number', value: 10 },
+        { id: 'qc2', enabled: true, field: 'vwap', operator: '>', valueType: 'number', value: 5 },
+      ],
+      filterFormula:
+        'close > 0 and vwap20 > 0 and turnover_rate > 0 and rsi >= 0 and pct_diff(close, vwap20) > -40 and coalesce(fcf, 1) > -1e12',
+      scoreFormula:
+        '35 * ind_rank_pct(roe) + 25 * ind_zscore(ep) + 20 * rank_pct(cmf) + 20 * rank_pct(winsorize(sharpe, -2, 5))',
+      sortBy: 'model_score',
+      sortOrder: 'DESC',
+      limit: 20,
+    });
+    assert.equal(quantDslRes.ok, true, `Expanded quant DSL failed: ${quantDslRes.error}`);
+    assert.ok(quantDslRes.rows.length > 0);
+
     const subsetRes = await math.execute({
       mode: 'hybrid',
       logic: 'AND',
@@ -159,7 +186,7 @@ async function main() {
     });
     assert.equal(subsetRes.ok, true);
     assert.equal(subsetRes.rows.length, 2);
-    console.log('  ✓ All 5 quantitative models, AST compiler & thscodes Explorer filter verified');
+    console.log('  ✓ All 7 quantitative models, VWAP/close/industry-neutral AST compiler & thscodes filter verified');
 
     // 3. Tonghuashun Multi-Account Pool
     console.log('[3/8] Testing Tonghuashun Account Pool...');
@@ -262,6 +289,189 @@ async function main() {
     const afterRun = await automation.runTaskNow(initialTasks[0].id);
     assert.equal(afterRun[0].lastRunStatus, 'success');
     console.log('  ✓ Automation pipeline execution summary:', afterRun[0].lastRunSummary);
+
+    // 6B. Verify newly wired public Financial-API sync tasks (auction, special-data, ths-indices) against local mock server
+    const mockThsServer = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      const sendOk = (data) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ code: 0, message: 'success', request_id: 'mock_req', data }));
+      };
+      if (u.pathname === '/api/a-share/auction/snapshot') {
+        const codes = (u.searchParams.get('thscodes') || '').split(',').filter(Boolean);
+        return sendOk({
+          timestamp: Date.now(),
+          auction_phase: 'final',
+          data_status: 'ready',
+          total: codes.length,
+          item: codes.map((c) => ({
+            thscode: c,
+            ticker: c.split('.')[0],
+            name: '测试标的',
+            auction_price: 102.5,
+            auction_pct: 1.85,
+            auction_volume: 45000,
+            auction_amount: 4612500,
+            auction_unmatched: 3200,
+            auction_turnover_pct: 0.04,
+            auction_yesterday_ratio_pct: 9.5,
+            auction_volume_ratio: 2.35,
+            pre_close_price: 100.64,
+            open_price: 102.5,
+            last_price: 102.5,
+            float_market_cap: 85000000000,
+          })),
+        });
+      }
+      if (u.pathname === '/api/a-share/auction/short-term-benchmark') {
+        return sendOk({ date: '2026-12-29', score: 78 });
+      }
+      if (u.pathname === '/api/a-share/special-data/limit-up-pool') {
+        return sendOk({
+          timestamp: Date.now(),
+          pagination: { total: 1, pages: 1, size: 200, page: 1 },
+          item: [
+            {
+              thscode: '300308.SZ',
+              ticker: '300308',
+              name: '中际旭创',
+              continue_day_cnt: 2,
+              continue_day_text: '2连板',
+              seal_money: 280000000,
+              max_seal_money: 410000000,
+              limit_up_time: '09:42',
+              limit_up_reason: 'AI光模块算力',
+            },
+          ],
+        });
+      }
+      if (
+        u.pathname === '/api/a-share/special-data/limit-down-pool' ||
+        u.pathname === '/api/a-share/special-data/limit-break-pool'
+      ) {
+        return sendOk({ timestamp: Date.now(), pagination: { total: 0, pages: 1, size: 200, page: 1 }, item: [] });
+      }
+      if (u.pathname === '/api/a-share/special-data/limit-up-statistics') {
+        return sendOk({ trade_date: '2026-12-29', seal_rate: 0.76, limit_up_stock_count: 68 });
+      }
+      if (u.pathname === '/api/a-share/special-data/limit-up-ladder') {
+        return sendOk({ timestamp: Date.now(), item: [] });
+      }
+      if (u.pathname === '/api/a-share/special-data/dragon-tiger-list') {
+        return sendOk({
+          timestamp: Date.now(),
+          trade_date: '2026-12-29',
+          stock_items: [
+            {
+              thscode: '300308.SZ',
+              net_value: 350000000,
+              net_rate: 0.095,
+              buy_value: 680000000,
+              sell_value: 330000000,
+              org_net_value: 240000000,
+              org_net_rate: 0.065,
+              org_buy_num: 4,
+              org_sell_num: 1,
+              hot_money_net_value: 110000000,
+              limit_reason: 'AI光模块算力',
+              range_days: 1,
+            },
+          ],
+        });
+      }
+      if (
+        u.pathname === '/api/a-share/special-data/hot-stock-list' ||
+        u.pathname === '/api/a-share/special-data/skyrocket-list'
+      ) {
+        return sendOk({
+          timestamp: Date.now(),
+          item: [{ thscode: '300033.SZ', rank: 1, heat: '2150000', rank_change: 12, rank_trend: 'up' }],
+        });
+      }
+      if (
+        u.pathname === '/api/a-share/special-data/abnormal-monitor-list' ||
+        u.pathname === '/api/a-share/special-data/anomaly-analysis-list' ||
+        u.pathname === '/api/a-share/special-data/auction-stock-opportunities'
+      ) {
+        return sendOk({ timestamp: Date.now(), item: [] });
+      }
+      if (u.pathname === '/api/a-share-index/catalog/ths-index-list') {
+        const tag = u.searchParams.get('tag');
+        return sendOk({
+          timestamp: Date.now(),
+          item:
+            tag === 'industry'
+              ? [{ thscode: '881121.TI', name: '半导体及元件' }]
+              : [{ thscode: '886042.TI', name: '白酒概念' }],
+        });
+      }
+      if (u.pathname === '/api/a-share-index/prices/snapshot') {
+        const codes = (u.searchParams.get('thscodes') || '').split(',').filter(Boolean);
+        return sendOk({
+          timestamp: Date.now(),
+          total: codes.length,
+          item: codes.map((c) => ({
+            thscode: c,
+            ticker: c.split('.')[0],
+            last_price: 2860.5,
+            price_change: 48.2,
+            price_change_ratio_pct: 1.71,
+            volume: 120000000,
+            turnover: 58000000000,
+          })),
+        });
+      }
+      if (u.pathname === '/api/a-share-index/constituents/ths-stock-list') {
+        return sendOk({
+          timestamp: Date.now(),
+          item: [
+            { thscode: '002371.SZ', ticker: '002371', name: '北方华创' },
+            { thscode: '688981.SH', ticker: '688981', name: '中芯国际' },
+          ],
+        });
+      }
+      return sendOk({ timestamp: Date.now(), item: [] });
+    });
+    await new Promise((resolve) => mockThsServer.listen(0, '127.0.0.1', resolve));
+    const thsPort = mockThsServer.address().port;
+    try {
+      pool.setBaseUrl(`http://127.0.0.1:${thsPort}`);
+      const mockAcc = pool.addAccount({ label: 'MockTHS', apiKey: 'ths_mock_live_key_123456', qpsLimit: 20 });
+      await db.setMeta('is_demo_data', 'false');
+
+      await sync.startTask('auction_snapshot');
+      await sync.startTask('special_market_data');
+      await sync.startTask('ths_indices_sectors');
+
+      const postStats = await db.getCoverageStats();
+      assert.equal(postStats.auctionCount, 30);
+      assert.ok(postStats.limitPoolCount >= 1);
+      assert.ok(postStats.dragonTigerCount >= 1);
+      assert.ok(postStats.hotStockCount >= 1);
+      assert.ok(postStats.sectorIndexCount >= 8);
+
+      const specialOverview = await plugins.invokeTool('query_market_special_overview', {}, {});
+      assert.equal(specialOverview.output.ok, true);
+      assert.equal(specialOverview.output.limitUpLeaders[0].continue_day_cnt, 2);
+
+      const lhbScreened = await math.execute({
+        mode: 'hybrid',
+        logic: 'AND',
+        conditions: [],
+        filterFormula: 'limit_up_days >= 2 and org_net_value > 1e8',
+        scoreFormula: '50 * rank_pct(org_net_value) + 50 * rank_pct(auction_volume_ratio)',
+        sortBy: 'model_score',
+        sortOrder: 'DESC',
+        limit: 10,
+      });
+      assert.equal(lhbScreened.ok, true);
+      assert.equal(lhbScreened.rows[0]?.thscode, '300308.SZ');
+      console.log('  ✓ Public HiThink Auction, Special-Data (Limit/LHB/Hot) & THS Sector Indices sync verified');
+
+      pool.removeAccount(mockAcc.id);
+    } finally {
+      mockThsServer.close();
+    }
 
     // 7. Natural-Language Creator Mode + Zero-Loss AI Screening Deliverable Materialization
     console.log('[7/8] Testing AI Zero-Loss Result Materialization & Natural-Language Skill/Plugin Creator...');

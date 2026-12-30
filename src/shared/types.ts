@@ -46,6 +46,9 @@ export interface ThsPoolSummary {
 export type SyncTaskKind =
   | 'universe'
   | 'snapshots'
+  | 'auction_snapshot'
+  | 'special_market_data'
+  | 'ths_indices_sectors'
   | 'market_dump_10d'
   | 'market_dump_full'
   | 'adjustment_factors'
@@ -83,6 +86,11 @@ export interface DbCoverageStats {
   cashflowCount: number;
   indicatorStockCount: number;
   watchlistCount: number;
+  auctionCount: number;
+  limitPoolCount: number;
+  dragonTigerCount: number;
+  hotStockCount: number;
+  sectorIndexCount: number;
 }
 
 export interface StockFactorRow {
@@ -93,31 +101,75 @@ export interface StockFactorRow {
   industry: string | null;
   list_date: string | null;
   in_watchlist: boolean;
+  // Price, OHLCV, VWAP & Market Cap / Turnover Rate
   last_price: number | null;
+  close: number | null;
+  bar_close: number | null;
   price_change: number | null;
   price_change_ratio_pct: number | null;
   open_price: number | null;
   high_price: number | null;
   low_price: number | null;
   prev_price: number | null;
+  vwap: number | null;
+  vwap_bias_pct: number | null;
+  amplitude_pct: number | null;
+  gap_pct: number | null;
+  intraday_ret_pct: number | null;
+  close_position_pct: number | null;
   volume: number | null;
   turnover: number | null;
+  float_market_cap: number | null;
+  implied_market_cap: number | null;
+  turnover_rate_pct: number | null;
+  // Moving Averages, Multi-day VWAP, Momentum, Oscillators & Money Flow Proxies
   ma5: number | null;
   ma10: number | null;
   ma20: number | null;
   ma60: number | null;
+  ma120: number | null;
+  ma250: number | null;
+  vwap_5d: number | null;
+  vwap_20d: number | null;
+  vwap_60d: number | null;
+  vwap20_bias_pct: number | null;
   ma20_bias_pct: number | null;
+  ma60_bias_pct: number | null;
   ret_5d: number | null;
+  ret_10d: number | null;
   ret_20d: number | null;
   ret_60d: number | null;
+  ret_120d: number | null;
+  ret_250d: number | null;
   volatility_20d: number | null;
+  volatility_60d: number | null;
+  atr_14: number | null;
+  atr_pct: number | null;
+  rsi_14: number | null;
+  mfi_14: number | null;
+  cmf_20d: number | null;
+  bb_width_pct: number | null;
+  bb_pct_b: number | null;
+  max_drawdown_60d_pct: number | null;
+  sharpe_60d: number | null;
   vol_ratio_5d: number | null;
+  turnover_ma20: number | null;
   high_52w_pct: number | null;
+  low_52w_rebound_pct: number | null;
+  industry_change_pct: number | null;
+  alpha_vs_industry_pct: number | null;
+  // Valuation & Yields
   pe_ttm: number | null;
   pe_mrq: number | null;
   pb_mrq: number | null;
   ps_ttm: number | null;
   pcf_ttm: number | null;
+  ep_yield_pct: number | null;
+  bp_yield_pct: number | null;
+  peg_ratio: number | null;
+  fcf_yield_pct: number | null;
+  dividend_payout_yield_pct: number | null;
+  // All 24 Official Financial Indicators & Three-Statement Forensic Factors
   latest_report: string | null;
   roe: number | null;
   deduct_roe: number | null;
@@ -129,22 +181,62 @@ export interface StockFactorRow {
   operating_profit_yoy: number | null;
   assets_growth_yoy: number | null;
   debt_to_assets: number | null;
+  long_term_debt_equity_ratio: number | null;
   current_ratio: number | null;
   quick_ratio: number | null;
   cash_ratio: number | null;
+  earned_interest_multiple: number | null;
   asset_turnover: number | null;
   inventory_turnover: number | null;
+  current_asset_turnover: number | null;
+  ar_turnover: number | null;
   ocf_yoy: number | null;
   net_profit_cash_content: number | null;
   ocf_to_revenue: number | null;
+  cash_operating_index: number | null;
+  cash_meet_invest_ratio: number | null;
   operating_income: number | null;
+  operating_profit: number | null;
   parent_holder_net_profit: number | null;
   research_and_development_expenses: number | null;
   rd_ratio_pct: number | null;
+  expense_ratio_pct: number | null;
   act_cash_flow_net: number | null;
+  fcf: number | null;
+  cash: number | null;
+  accounts_receivable: number | null;
+  cash_to_assets_pct: number | null;
+  ar_to_revenue_pct: number | null;
   assets_total: number | null;
+  total_debt: number | null;
   holder_equity_total: number | null;
   basic_eps: number | null;
+  // Public Call Auction, Limit Pool, Dragon-Tiger, Hot List & Anomaly Factors
+  auction_price: number | null;
+  auction_pct: number | null;
+  auction_volume: number | null;
+  auction_amount: number | null;
+  auction_unmatched: number | null;
+  auction_turnover_pct: number | null;
+  auction_yesterday_ratio_pct: number | null;
+  auction_volume_ratio: number | null;
+  is_limit_up: number | null;
+  is_limit_down: number | null;
+  is_limit_break: number | null;
+  limit_up_days: number | null;
+  seal_money: number | null;
+  max_seal_money: number | null;
+  limit_open_times: number | null;
+  lhb_net_value: number | null;
+  lhb_net_rate_pct: number | null;
+  org_net_value: number | null;
+  org_net_rate_pct: number | null;
+  hot_money_net_value: number | null;
+  hot_rank: number | null;
+  hot_heat: number | null;
+  hot_rank_change: number | null;
+  skyrocket_rank: number | null;
+  abnormal_monitor_type: number | null;
   model_score?: number | null;
 }
 
@@ -208,6 +300,26 @@ export interface CashFlowRow {
   cash_equivalents_net_addition: number | null;
 }
 
+export interface StockSpecialSnapshot {
+  poolStatus: string | null;
+  limitTime: string | null;
+  limitReason: string | null;
+  continueDays: number | null;
+  sealMoney: number | null;
+  openTimes: number | null;
+  lhbTradeDate: string | null;
+  lhbNetValue: number | null;
+  orgNetValue: number | null;
+  hotMoneyNetValue: number | null;
+  hotRank: number | null;
+  hotRankChange: number | null;
+  skyrocketRank: number | null;
+  abnormalLabel: string | null;
+  anomalyTag: string | null;
+  anomalyReason: string | null;
+  auctionWarnName: string | null;
+}
+
 export interface StockDetailBundle {
   overview: StockFactorRow | null;
   klines: KlineBar[];
@@ -218,6 +330,7 @@ export interface StockDetailBundle {
   incomeStatements: IncomeStatementRow[];
   balanceSheets: BalanceSheetRow[];
   cashFlows: CashFlowRow[];
+  special?: StockSpecialSnapshot | null;
 }
 
 // ==================== Math Model Screener ====================

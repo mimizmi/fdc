@@ -439,9 +439,9 @@ export const AccountPoolView: React.FC<Props> = ({
           <div className="grid grid-cols-2 gap-3">
             <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] flex flex-col justify-between gap-2">
               <div>
-                <div className="font-semibold text-xs">① 全市场实时行情 + 估值并发快照</div>
+                <div className="font-semibold text-xs">① 全市场实时行情 + 估值 + 竞价流通市值</div>
                 <p className="text-[11.5px] text-[var(--dsw-label-secondary)] mt-1">
-                  自动分片（100只/批）在所有健康账号间多并发拉取全 A 最新价、涨跌幅、成交额与 PE/PB/PS/PCF 估值。
+                  自动分片（100只/批）并发拉取全 A 最新价、VWAP、PE/PB/PS/PCF 估值以及公开集合竞价流通市值与真实换手率。
                 </p>
               </div>
               <button
@@ -521,6 +521,50 @@ export const AccountPoolView: React.FC<Props> = ({
               >
                 <FileSpreadsheet size={13} />
                 <span>并发采集财报与五维指标</span>
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] flex flex-col justify-between gap-2">
+              <div>
+                <div className="font-semibold text-xs">⑤ 公开特色盘面数据 (涨跌停/龙虎榜/热榜)</div>
+                <p className="text-[11.5px] text-[var(--dsw-label-secondary)] mt-1">
+                  同步涨停/跌停/炸板池、连板高度与封单额、公开龙虎榜机构/游资净买、同花顺热榜飙升榜及盘面异动池。
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  disabled={isRunning}
+                  onClick={() => triggerSync('special_market_data')}
+                  className="dsh-btn dsh-btn-soft flex-1"
+                >
+                  <Activity size={13} />
+                  <span>同步特色盘面榜单</span>
+                </button>
+                <button
+                  disabled={isRunning}
+                  onClick={() => triggerSync('auction_snapshot')}
+                  className="dsh-btn"
+                  title="仅快速重刷全市场 9:15-9:25 集合竞价与流通市值快照"
+                >
+                  <span>竞价专项</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] flex flex-col justify-between gap-2">
+              <div>
+                <div className="font-semibold text-xs">⑥ 同花顺行业与概念指数同步</div>
+                <p className="text-[11.5px] text-[var(--dsw-label-secondary)] mt-1">
+                  同步公开同花顺行业/概念指数目录、板块最新涨跌幅及行业成分股映射，赋能同行业中性化因子打分。
+                </p>
+              </div>
+              <button
+                disabled={isRunning}
+                onClick={() => triggerSync('ths_indices_sectors')}
+                className="dsh-btn w-full"
+              >
+                <RefreshCw size={13} />
+                <span>同步行业/概念指数与成分归属</span>
               </button>
             </div>
           </div>
