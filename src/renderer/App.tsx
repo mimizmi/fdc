@@ -642,6 +642,7 @@ export const App: React.FC = () => {
                       onNavigateSkills={() => openOrFocusSingletonTab('plugins')}
                       onOpenExplorerWithCodes={handleOpenExplorerWithCodes}
                       onOpenPluginBoardTab={handleOpenPluginBoardTab}
+                      onOpenAutomation={() => openOrFocusSingletonTab('automation')}
                       onRefreshGlobalStats={refreshGlobalStats}
                     />
                   )}
@@ -656,6 +657,7 @@ export const App: React.FC = () => {
                       onOpenExplorerWithCodes={handleOpenExplorerWithCodes}
                       onOpenPluginBoardTab={handleOpenPluginBoardTab}
                       onOpenPluginsHub={() => openOrFocusSingletonTab('plugins')}
+                      onOpenAutomation={() => openOrFocusSingletonTab('automation')}
                       onOpenSettings={openSettings}
                       onSessionUpdated={refreshWorkspaces}
                       onRefreshGlobalStats={refreshGlobalStats}
@@ -707,6 +709,12 @@ export const App: React.FC = () => {
                     <AutomationTasksView
                       workspaces={workspaces}
                       onRefreshWorkspaces={refreshWorkspaces}
+                      onBuildWithAi={() =>
+                        void handleCreateAndOpenSession(
+                          activeWorkspaceId || undefined,
+                          '/automation-architect ',
+                        )
+                      }
                     />
                   )}
                 </div>

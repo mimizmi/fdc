@@ -13,7 +13,7 @@
     "build": "pnpm build:renderer && pnpm build:electron",
     "typecheck": "tsc --noEmit",
     "start": "pnpm build && electron .",
-    "test:headless": "pnpm build:electron && node scripts/verify-engine.mjs",
+    "test:headless": "pnpm build:electron && node scripts/verify-engine.mjs && node scripts/verify-features.mjs",
     "pack:dir": "pnpm build && electron-builder --win dir",
     "pack:win": "pnpm build && electron-builder --win nsis dir"
   },

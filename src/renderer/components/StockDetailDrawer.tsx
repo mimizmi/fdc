@@ -25,6 +25,7 @@ import type {
   StockDetailBundle,
 } from '../../shared/types';
 import { fmtCnyAmount, fmtNum, fmtSignedPct, priceColorClass } from '../utils/format';
+import { PinganInsightCard } from './PinganInsight';
 
 interface Props {
   thscode: string | null;
@@ -411,6 +412,8 @@ export const StockDetailDrawer: React.FC<Props> = ({
               )}
             </div>
           )}
+
+        <PinganInsightCard thscode={thscode} />
 
         {/* Core Snapshot Grid */}
         <div className="grid grid-cols-4 gap-2 tabular-nums">

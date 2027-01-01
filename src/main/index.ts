@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
 import { AutomationSchedulerService } from './automation/automation-scheduler';
 import { FdcDuckDB } from './db/duckdb-engine';
+import { queryLimitStreakBoard } from './db/limit-streak';
 import { seedDemoUniverse } from './db/seed-demo';
 import { DeepSeekOfficialAccountService } from './harness/deepseek-account';
 import { DeepSeekAgentService } from './harness/deepseek-agent';
 import { LlmProviderRegistry } from './harness/llm-providers';
 import { PluginRegistry } from './harness/plugin-registry';
 import { SkillRegistry } from './harness/skill-registry';
+import { PinganAiInsightService } from './pingan/ai-insight-service';
 import { MathScreenerEngine } from './screener/math-engine';
 import { SecretStore } from './security/secret-store';
 import { HITHINK_BASE_URL, ThsAccountPool } from './ths/account-pool';
@@ -33,6 +35,7 @@ interface HostContainer {
   agent: DeepSeekAgentService;
   workspaces: WorkspaceSessionManager;
   automation: AutomationSchedulerService;
+  pingan: PinganAiInsightService;
   updater: FdcAutoUpdater;
 }
 
@@ -112,6 +115,7 @@ async function bootstrapHost(): Promise<HostContainer> {
       mainWindow?.webContents.send('automation:changed', tasks);
     },
   });
+  plugins.setAutomationService(automation);
   automation.startBackgroundLoop();
 
   const updater = new FdcAutoUpdater((st) => {
@@ -132,6 +136,7 @@ async function bootstrapHost(): Promise<HostContainer> {
     agent,
     workspaces,
     automation,
+    pingan: new PinganAiInsightService(db, dataDir),
     updater,
   };
 }
@@ -256,6 +261,13 @@ function registerIpcHandlers(c: HostContainer): void {
     return { saved: true, filePath: res.filePath };
   });
 
+  ipcMain.handle('db:limit-streak-board', () => queryLimitStreakBoard(c.db));
+
+  // Ping An Securities AI Insight (explicit user action only)
+  ipcMain.handle('pingan:get-cached', (_e, thscodes: string[]) => c.pingan.getCached(thscodes));
+  ipcMain.handle('pingan:fetch', (_e, thscodes: string[]) => c.pingan.fetch(thscodes));
+  ipcMain.handle('pingan:remove', (_e, thscodes: string[]) => c.pingan.remove(thscodes));
+
   // HiThink Account Pool & Isolated QR Portal
   ipcMain.handle('ths:list-accounts', () => ({
     accounts: c.pool.listAccounts(),
@@ -292,16 +304,34 @@ function registerIpcHandlers(c: HostContainer): void {
   ipcMain.handle('sync:start', (_e, kind, options) => c.sync.startTask(kind, options));
   ipcMain.handle('sync:cancel', () => c.sync.cancelActiveJob());
 
-  // Math Model Screener
+  // Math Model Screener & Multi-Model Set Algebra
   ipcMain.handle('math:execute', (_e, req) => c.math.execute(req));
+  ipcMain.handle('math:execute-set-op', (_e, req) => c.math.executeSetOperation(req));
   ipcMain.handle('math:list-models', () => c.math.listModels());
   ipcMain.handle('math:save-model', (_e, input) => {
     const saved = c.math.saveModel(input);
     return { saved, models: c.math.listModels() };
   });
+  ipcMain.handle('math:update-model-meta', (_e, id: string, patch) => {
+    const updated = c.math.updateModelMeta(id, patch);
+    return { updated, models: c.math.listModels() };
+  });
+  ipcMain.handle('math:duplicate-model', (_e, id: string, customName?: string) => {
+    const duplicated = c.math.duplicateModel(id, customName);
+    return { duplicated, models: c.math.listModels() };
+  });
   ipcMain.handle('math:delete-model', (_e, id: string) => {
     c.math.deleteModel(id);
     return { models: c.math.listModels() };
+  });
+  ipcMain.handle('math:list-combinations', () => c.math.listCombinations());
+  ipcMain.handle('math:save-combination', (_e, input) => {
+    const saved = c.math.saveCombination(input);
+    return { saved, combinations: c.math.listCombinations() };
+  });
+  ipcMain.handle('math:delete-combination', (_e, id: string) => {
+    c.math.deleteCombination(id);
+    return { combinations: c.math.listCombinations() };
   });
 
   // DSH Plugins & Skills
@@ -426,6 +456,12 @@ function registerIpcHandlers(c: HostContainer): void {
   );
   ipcMain.handle('auto:delete', (_e, id: string) => c.automation.deleteTask(id));
   ipcMain.handle('auto:run-now', (_e, id: string) => c.automation.runTaskNow(id));
+  ipcMain.handle('auto:dry-run', async (_e, name: string, steps) => {
+    const { finalRows: _rows, ...rest } = await c.automation.executePipelineSteps(name, steps, {
+      dryRun: true,
+    });
+    return rest;
+  });
 
   // GitHub Auto-Updater
   ipcMain.handle('updater:get-state', () => c.updater.getState());

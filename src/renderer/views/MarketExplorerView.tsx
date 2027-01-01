@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Search,
   Star,
@@ -19,6 +19,14 @@ import {
   fmtSignedPct,
   priceColorClass,
 } from '../utils/format';
+
+import { LimitStreakPanel } from '../components/LimitStreakPanel';
+import {
+  PinganBulkAddButton,
+  PinganInsightRow,
+  PinganInsightToggle,
+} from '../components/PinganInsight';
+import { usePinganInsights } from '../state/pingan-insights';
 
 interface Props {
   selectedStock: string | null;
@@ -53,11 +61,17 @@ export const MarketExplorerView: React.FC<Props> = ({
   const [activeFilterCodes, setActiveFilterCodes] = useState<string[] | null>(
     initialFilterCodes && initialFilterCodes.length > 0 ? initialFilterCodes : null,
   );
+  const [filterLabel, setFilterLabel] = useState(initialFilterLabel);
+  const [board, setBoard] = useState<'quotes' | 'streak'>('quotes');
+  const [expandedInsight, setExpandedInsight] = useState<string | null>(null);
   const [lens, setLens] = useState<LensMode>('overview');
   const [sortBy, setSortBy] = useState<string>('turnover');
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  const rowCodes = useMemo(() => rows.map((r) => r.thscode), [rows]);
+  const { insights } = usePinganInsights(rowCodes);
 
   const loadRows = useCallback(async () => {
     setLoading(true);
@@ -248,6 +262,45 @@ export const MarketExplorerView: React.FC<Props> = ({
         </div>
       )}
 
+      <div className="flex items-center gap-1 shrink-0 border-b border-[var(--dsw-border)] text-xs">
+        {(
+          [
+            { id: 'quotes', label: '行情与研究' },
+            { id: 'streak', label: '连续涨跌停榜' },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setBoard(t.id)}
+            className={`px-3 py-1.5 -mb-px border-b-2 cursor-pointer transition ${
+              board === t.id
+                ? 'border-[var(--dsw-brand)] font-semibold'
+                : 'border-transparent text-[var(--dsw-label-secondary)] hover:text-[var(--dsw-label-primary)]'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {board === 'streak' && (
+        <LimitStreakPanel
+          selectedStock={selectedStock}
+          onSelectStock={onSelectStock}
+          hasThsAccount={(poolSummary?.healthyAccounts ?? 0) > 0}
+          onConfigureAccounts={() => onNavigateTab('accounts')}
+          onRefreshGlobalStats={onRefreshGlobalStats}
+          onShowInExplorer={(codes, label) => {
+            setActiveFilterCodes(codes);
+            setFilterLabel(label);
+            setBoard('quotes');
+          }}
+          refreshTrigger={refreshTrigger}
+        />
+      )}
+
+      {board === 'quotes' && (
+      <>
       {/* Filter & Lens Toolbar */}
       <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
         <div className="flex items-center gap-2 flex-wrap">
@@ -276,7 +329,7 @@ export const MarketExplorerView: React.FC<Props> = ({
             <div className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
               <Sparkles size={12} />
               <span className="max-w-[220px] truncate">
-                AI/选股池聚焦：{initialFilterLabel || '精选标的'} ({activeFilterCodes.length})
+                AI/选股池聚焦：{filterLabel || '精选标的'} ({activeFilterCodes.length})
               </span>
               <button
                 onClick={() => setActiveFilterCodes(null)}
@@ -310,7 +363,7 @@ export const MarketExplorerView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {/* Column Lens Switcher */}
           <div className="flex items-center rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] p-0.5 text-xs">
             {(
@@ -325,7 +378,7 @@ export const MarketExplorerView: React.FC<Props> = ({
               <button
                 key={l.id}
                 onClick={() => setLens(l.id)}
-                className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                className={`px-2.5 py-1 rounded-md cursor-pointer transition whitespace-nowrap ${
                   lens === l.id
                     ? 'bg-[var(--dsw-brand)] text-white font-medium'
                     : 'text-[var(--dsw-label-secondary)]'
@@ -336,6 +389,7 @@ export const MarketExplorerView: React.FC<Props> = ({
             ))}
           </div>
 
+          <PinganBulkAddButton codes={rowCodes} />
           <button className="dsh-btn" onClick={handleExportCsv}>
             <Download size={13} />
             <span>导出 CSV</span>
@@ -345,7 +399,7 @@ export const MarketExplorerView: React.FC<Props> = ({
 
       {/* Main High-Density Research Table */}
       <div className="flex-1 dsh-card overflow-hidden flex flex-col min-h-0">
-        <div className="flex-1 overflow-auto">
+        <div className="flex-1 overflow-auto @container">
           <table className="w-full text-xs tabular-nums border-collapse">
             <thead className="sticky top-0 z-10 bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)] border-b border-[var(--dsw-border)]">
               <tr>
@@ -360,6 +414,7 @@ export const MarketExplorerView: React.FC<Props> = ({
                   onSort={handleSort}
                 />
                 <SortHeader label="成交额" col="turnover" current={sortBy} onSort={handleSort} />
+                <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">平安 AI</th>
 
                 {lens === 'overview' && (
                   <>
@@ -470,8 +525,8 @@ export const MarketExplorerView: React.FC<Props> = ({
               {rows.map((r) => {
                 const active = selectedStock === r.thscode;
                 return (
+                  <React.Fragment key={r.thscode}>
                   <tr
-                    key={r.thscode}
                     onClick={() => onSelectStock(r.thscode)}
                     className={`border-b border-[var(--dsw-border)] cursor-pointer transition ${
                       active
@@ -523,6 +578,15 @@ export const MarketExplorerView: React.FC<Props> = ({
                     </td>
                     <td className="py-2.5 px-3 text-right text-[var(--dsw-label-secondary)]">
                       {fmtCnyAmount(r.turnover)}
+                    </td>
+                    <td className="py-2.5 px-2 text-right">
+                      <PinganInsightToggle
+                        thscode={r.thscode}
+                        expanded={expandedInsight === r.thscode}
+                        onToggle={() =>
+                          setExpandedInsight((c) => (c === r.thscode ? null : r.thscode))
+                        }
+                      />
                     </td>
 
                     {lens === 'overview' && (
@@ -608,12 +672,16 @@ export const MarketExplorerView: React.FC<Props> = ({
                       </>
                     )}
                   </tr>
+                  {expandedInsight === r.thscode && insights.has(r.thscode) && (
+                    <PinganInsightRow thscode={r.thscode} colSpan={15} />
+                  )}
+                  </React.Fragment>
                 );
               })}
 
               {rows.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={14} className="py-16 text-center text-[var(--dsw-label-tertiary)]">
+                  <td colSpan={15} className="py-16 text-center text-[var(--dsw-label-tertiary)]">
                     未找到符合过滤条件的股票标的。可清空搜索框或点击上方「演示样本」初始化数据。
                   </td>
                 </tr>
@@ -630,6 +698,8 @@ export const MarketExplorerView: React.FC<Props> = ({
           <span>排序字段: {sortBy} ({sortOrder})</span>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 };

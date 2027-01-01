@@ -349,6 +349,70 @@ export interface StockDetailBundle {
   special?: StockSpecialSnapshot | null;
 }
 
+// ==================== Consecutive Limit-Up / Limit-Down Leaderboard ====================
+
+export interface LimitStreakItem {
+  thscode: string;
+  name: string;
+  industry: string | null;
+  inWatchlist: boolean;
+  direction: 'up' | 'down';
+  streakDays: number;
+  /** Streak rebuilt from local bars; null when the stock only appears in the official pool. */
+  computedDays: number | null;
+  daysSource: 'official' | 'computed';
+  streakStartMs: number | null;
+  streakGainPct: number | null;
+  hitsIn10Days: number | null;
+  limitPct: number | null;
+  isOnePrice: boolean;
+  lastPrice: number | null;
+  changePct: number | null;
+  turnover: number | null;
+  turnoverRatePct: number | null;
+  floatMarketCap: number | null;
+  sealMoney: number | null;
+  limitReason: string | null;
+  limitTime: string | null;
+}
+
+export interface LimitStreakBoard {
+  asOfMs: number | null;
+  latestBarMs: number | null;
+  poolUpdatedMs: number | null;
+  /** Weekdays between the latest local bar and the current session (holidays not excluded). */
+  missingSessions: number;
+  up: LimitStreakItem[];
+  down: LimitStreakItem[];
+}
+
+// ==================== Ping An Securities AI Insight ====================
+
+export interface PinganAiSection {
+  tags: string[];
+  points: string[];
+}
+
+export interface PinganAiInsight {
+  thscode: string;
+  name: string | null;
+  /** `restricted`: Ping An withholds analysis of its own affiliates for compliance. */
+  status: 'ok' | 'restricted' | 'empty';
+  star: number | null;
+  summary: string | null;
+  news: PinganAiSection;
+  capital: PinganAiSection;
+  skill: PinganAiSection;
+  sourceUpdatedMs: number | null;
+  fetchedAtMs: number;
+}
+
+export interface PinganInsightFetchResult {
+  insights: PinganAiInsight[];
+  unchanged: number;
+  failed: Array<{ thscode: string; error: string }>;
+}
+
 // ==================== Math Model Screener ====================
 
 export type ComparisonOperator =
@@ -394,7 +458,71 @@ export interface SavedMathModel {
   description: string;
   category: 'value' | 'growth' | 'momentum' | 'quality' | 'custom';
   builtIn?: boolean;
+  pinned?: boolean;
+  sourceBuiltInId?: string;
   request: MathScreenerRequest;
+  updatedAt: number;
+}
+
+export type MultiModelSetOperator =
+  | 'intersect'
+  | 'union'
+  | 'difference'
+  | 'complement'
+  | 'symmetric_diff'
+  | 'at_least_k';
+
+export type MultiModelScoreStrategy =
+  | 'equal_avg'
+  | 'weighted_sum'
+  | 'primary_model'
+  | 'hit_count_first';
+
+export interface MultiModelMemberSpec {
+  modelId: string;
+  weight?: number;
+}
+
+export interface MultiModelSetRequest {
+  operator: MultiModelSetOperator;
+  primaryModelId: string;
+  models: MultiModelMemberSpec[];
+  minHitCount?: number;
+  scoreStrategy: MultiModelScoreStrategy;
+  onlyWatchlist?: boolean;
+  exchangeFilter?: string;
+  searchQuery?: string;
+  thscodes?: string[];
+  sortBy?: string;
+  sortOrder?: 'DESC' | 'ASC';
+  limit?: number;
+}
+
+export interface ModelSetAttribution {
+  matchedModelIds: string[];
+  matchedModelNames: string[];
+  hitCount: number;
+  perModelScores: Record<string, number | null>;
+}
+
+export interface MultiModelBreakdownItem {
+  modelId: string;
+  modelName: string;
+  matchedCount: number;
+  role: 'primary' | 'member' | 'excluded';
+}
+
+export interface MultiModelSetResponse extends MathScreenerResponse {
+  operator: MultiModelSetOperator;
+  breakdown: MultiModelBreakdownItem[];
+  attributions: Record<string, ModelSetAttribution>;
+}
+
+export interface SavedModelCombination {
+  id: string;
+  name: string;
+  description: string;
+  request: MultiModelSetRequest;
   updatedAt: number;
 }
 
@@ -482,13 +610,15 @@ export interface AiScreeningDeliverable {
 }
 
 export interface AiCreatedExtensionArtifact {
-  kind: 'skill' | 'plugin';
+  kind: 'skill' | 'plugin' | 'automation';
   id: string;
   title: string;
   description: string;
   slashCommand?: string;
   toolNames?: string[];
   hasBoard?: boolean;
+  stepCount?: number;
+  scheduleSummary?: string;
   dryRunSummary?: string;
   filePath: string;
   createdAt: number;
@@ -657,23 +787,107 @@ export interface WorkspaceSessionDetail extends WorkspaceSessionSummary {
   messages: AiChatMessage[];
 }
 
-// ==================== Automation / Scheduled Tasks ====================
+// ==================== Automation / Multi-Step Scheduled Pipelines ====================
 
-export type AutomationTriggerFreq = 'daily' | 'weekdays' | 'interval_hours' | 'manual';
+export type AutomationTriggerFreq =
+  | 'daily'
+  | 'weekdays'
+  | 'weekly_days'
+  | 'interval_minutes'
+  | 'interval_hours'
+  | 'manual';
 
 export type AutomationActionKind =
+  | 'multi_step_pipeline'
   | 'sync_snapshots_and_math'
   | 'sync_10d_parquet_and_math'
   | 'run_ai_skill_to_workspace';
 
+export type AutomationStepKind =
+  | 'ths_sync'
+  | 'math_model'
+  | 'multi_model_set'
+  | 'duckdb_sql'
+  | 'pool_filter'
+  | 'ai_skill_research'
+  | 'watchlist_update'
+  | 'export_archive';
+
+export type AutomationStepCondition = 'always' | 'if_pool_non_empty' | 'if_pool_empty';
+
+export interface AutomationPipelineStep {
+  id: string;
+  name: string;
+  kind: AutomationStepKind;
+  enabled: boolean;
+  when?: AutomationStepCondition;
+  onError?: 'abort' | 'continue';
+  // ths_sync
+  syncKind?: SyncTaskKind | 'single_stock_deep_pool';
+  syncScope?: 'watchlist' | 'top200' | 'all';
+  // math_model / pool_filter
+  inputScope?: 'full_market' | 'watchlist' | 'previous_pool';
+  mathModelId?: string;
+  filterFormula?: string;
+  scoreFormula?: string;
+  // multi_model_set
+  setOperator?: MultiModelSetOperator;
+  primaryModelId?: string;
+  setModelIds?: string[];
+  minHitCount?: number;
+  scoreStrategy?: MultiModelScoreStrategy;
+  // duckdb_sql
+  customSql?: string;
+  // sorting & slicing
+  sortBy?: string;
+  sortOrder?: 'DESC' | 'ASC';
+  topN?: number;
+  // watchlist_update
+  watchlistOp?: 'add' | 'replace' | 'remove';
+  // ai_skill_research
+  skillCommand?: string;
+  prompt?: string;
+  // export_archive & workspace target
+  targetWorkspaceId?: string;
+  exportFormats?: Array<'workspace_session' | 'csv' | 'markdown'>;
+  fileNamePrefix?: string;
+}
+
+export interface AutomationStepTrace {
+  stepId: string;
+  stepName: string;
+  kind: AutomationStepKind;
+  status: 'success' | 'skipped' | 'error';
+  durationMs: number;
+  poolSizeBefore: number;
+  poolSizeAfter: number;
+  sampleStocks?: string[];
+  outputFiles?: string[];
+  detail: string;
+}
+
+export interface AutomationDryRunResult {
+  ok: boolean;
+  traces: AutomationStepTrace[];
+  finalCodes: string[];
+  summary: string;
+  error?: string;
+}
+
 export interface AutomationTaskRecord {
   id: string;
   name: string;
+  description?: string;
   enabled: boolean;
   frequency: AutomationTriggerFreq;
-  timeOfDay: string; // e.g. "15:35" (Asia/Shanghai)
+  timeOfDay: string; // Supports single "15:35" or comma-separated multi-times "09:26, 14:50, 15:35" (Asia/Shanghai)
+  daysOfWeek?: number[]; // 0=Sun, 1=Mon ... 6=Sat when frequency === 'weekly_days'
+  intervalMinutes?: number;
   intervalHours?: number;
+  onlyTradingHours?: boolean; // Restrict interval triggers to 09:15-15:10 Mon-Fri Shanghai time
   actionKind: AutomationActionKind;
+  steps?: AutomationPipelineStep[];
+  // Legacy single-action fields kept for full backward compatibility
   mathModelId?: string;
   skillCommand?: string;
   prompt?: string;
@@ -682,6 +896,8 @@ export interface AutomationTaskRecord {
   lastRunAt: number | null;
   lastRunStatus: 'idle' | 'running' | 'success' | 'error';
   lastRunSummary: string | null;
+  lastStepTraces?: AutomationStepTrace[];
+  lastMatchedCodes?: string[];
   nextRunAt: number | null;
   createdAt: number;
 }

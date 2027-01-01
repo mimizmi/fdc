@@ -19,6 +19,8 @@ import {
   Play,
   CheckCircle2,
   LayoutDashboard,
+  Clock,
+  Loader2,
 } from 'lucide-react';
 import type {
   AiChatMessage,
@@ -33,6 +35,8 @@ import type {
 } from '../../shared/types';
 import { buildScreenerCsv, fmtNum, fmtSignedPct, priceColorClass } from '../utils/format';
 import type { SettingsSectionId } from '../components/DshSettingsModal';
+import { PinganInsightInline } from '../components/PinganInsight';
+import { fillSkillCommand } from '../utils/skill-input';
 
 interface Props {
   sessionId: string;
@@ -43,6 +47,7 @@ interface Props {
   onOpenExplorerWithCodes: (codes: string[], label: string) => void;
   onOpenPluginBoardTab: (pluginId: string, title?: string) => void;
   onOpenPluginsHub: () => void;
+  onOpenAutomation: () => void;
   onOpenSettings: (section: SettingsSectionId) => void;
   onSessionUpdated: () => Promise<void>;
   onRefreshGlobalStats: () => Promise<void>;
@@ -59,6 +64,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
   onOpenExplorerWithCodes,
   onOpenPluginBoardTab,
   onOpenPluginsHub,
+  onOpenAutomation,
   onOpenSettings,
   onSessionUpdated,
   onRefreshGlobalStats,
@@ -86,6 +92,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
   const [banner, setBanner] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesRef = useRef<AiChatMessage[]>([]);
   messagesRef.current = messages;
 
@@ -200,6 +207,18 @@ export const WorkspaceSessionView: React.FC<Props> = ({
   const showToast = (text: string) => {
     setBanner(text);
     setTimeout(() => setBanner(null), 3600);
+  };
+
+  /** Picking a skill only prepares the composer; the user reviews, completes and sends it. */
+  const handlePickSkill = (slashCommand: string, example = '') => {
+    setCreatorMode(slashCommand === '/creator');
+    setInputText((prev) => fillSkillCommand(prev, slashCommand, example));
+    setShowSlashPopup(false);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      el?.focus();
+      el?.setSelectionRange(el.value.length, el.value.length);
+    });
   };
 
   const handleSend = async (explicitText?: string, forceCreator?: boolean) => {
@@ -429,7 +448,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
             {/* Active Skills Grid */}
             <div className="space-y-2">
               <div className="text-[11.5px] font-medium text-[var(--dsw-label-tertiary)] px-0.5">
-                已安装渐进式投研 Skills（点击直接运行）：
+                已安装渐进式投研 Skills（点击填入输入框）：
               </div>
               <div className="grid grid-cols-2 gap-3">
                 {skills
@@ -437,7 +456,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
                   .map((sk) => (
                     <button
                       key={sk.name}
-                      onClick={() => void handleSend(`${sk.slashCommand} `)}
+                      onClick={() => handlePickSkill(sk.slashCommand)}
                       className="text-left p-3.5 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-2)] hover:border-[var(--dsw-brand)] hover:bg-[var(--dsw-bg-hover)] transition cursor-pointer group"
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -520,10 +539,8 @@ export const WorkspaceSessionView: React.FC<Props> = ({
                       <CreatedExtensionCard
                         key={`${ext.kind}-${ext.id}`}
                         artifact={ext}
-                        onRunSkill={(cmd) => {
-                          setCreatorMode(false);
-                          void handleSend(`${cmd} `, false);
-                        }}
+                        onUseSkill={handlePickSkill}
+                        onOpenAutomation={onOpenAutomation}
                         onOpenPluginBoard={onOpenPluginBoardTab}
                         onOpenPluginsHub={onOpenPluginsHub}
                       />
@@ -602,10 +619,8 @@ export const WorkspaceSessionView: React.FC<Props> = ({
                   <CreatedExtensionCard
                     key={`${ext.kind}-${ext.id}`}
                     artifact={ext}
-                    onRunSkill={(cmd) => {
-                      setCreatorMode(false);
-                      void handleSend(`${cmd} `, false);
-                    }}
+                    onUseSkill={handlePickSkill}
+                    onOpenAutomation={onOpenAutomation}
                     onOpenPluginBoard={onOpenPluginBoardTab}
                     onOpenPluginsHub={onOpenPluginsHub}
                   />
@@ -678,11 +693,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
               {skills.map((sk) => (
                 <button
                   key={sk.name}
-                  onClick={() => {
-                    setInputText(`${sk.slashCommand} `);
-                    if (sk.name === 'dsh-extension-creator') setCreatorMode(true);
-                    setShowSlashPopup(false);
-                  }}
+                  onClick={() => handlePickSkill(sk.slashCommand)}
                   className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center justify-between gap-2 cursor-pointer"
                 >
                   <div className="min-w-0">
@@ -707,6 +718,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
             }`}
           >
             <textarea
+              ref={composerRef}
               rows={2}
               value={inputText}
               onChange={(e) => {
@@ -715,7 +727,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
                 setShowSlashPopup(v === '/' || (v.startsWith('/') && !v.includes(' ')));
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSend();
                 }
@@ -725,7 +737,7 @@ export const WorkspaceSessionView: React.FC<Props> = ({
                   ? '【✨ 创造模式已开启】用自然语言描述你想构建的选股 Skill 或带看板的 Plugin 插件（AI 将自动实测公式并热安装）...'
                   : '输入 / 触发投研技能，直接描述选股需求，或开启下方「创造 Skill/插件」用自然语言扩展功能...'
               }
-              className="w-full bg-transparent resize-none outline-none text-[13px] px-1.5 py-1"
+              className="w-full bg-transparent resize-none outline-none text-[13px] px-1.5 py-1 field-sizing-content min-h-12 max-h-48"
             />
 
             <div className="flex items-center justify-between pt-1.5 px-1 gap-2 flex-wrap">
@@ -884,10 +896,14 @@ export const ExpandableToolTraceList: React.FC<{ traces: AiToolCallTrace[] }> = 
 
 export const CreatedExtensionCard: React.FC<{
   artifact: AiCreatedExtensionArtifact;
-  onRunSkill: (slashCommand: string) => void;
+  onUseSkill: (slashCommand: string) => void;
   onOpenPluginBoard: (pluginId: string, title?: string) => void;
   onOpenPluginsHub: () => void;
-}> = ({ artifact, onRunSkill, onOpenPluginBoard, onOpenPluginsHub }) => {
+  onOpenAutomation: () => void;
+}> = ({ artifact, onUseSkill, onOpenPluginBoard, onOpenPluginsHub, onOpenAutomation }) => {
+  if (artifact.kind === 'automation') {
+    return <CreatedAutomationCard artifact={artifact} onOpenAutomation={onOpenAutomation} />;
+  }
   const isPlugin = artifact.kind === 'plugin';
   return (
     <div
@@ -924,11 +940,11 @@ export const CreatedExtensionCard: React.FC<{
         <div className="flex items-center gap-2 flex-wrap">
           {!isPlugin && artifact.slashCommand && (
             <button
-              onClick={() => onRunSkill(artifact.slashCommand!)}
+              onClick={() => onUseSkill(artifact.slashCommand!)}
               className="dsh-btn dsh-btn-primary !h-7 !text-xs"
             >
               <Play size={12} />
-              <span>立即运行 {artifact.slashCommand}</span>
+              <span>填入输入框 {artifact.slashCommand}</span>
             </button>
           )}
           {isPlugin && artifact.hasBoard && (
@@ -959,6 +975,63 @@ export const CreatedExtensionCard: React.FC<{
           {artifact.filePath}
         </span>
       </div>
+    </div>
+  );
+};
+
+const CreatedAutomationCard: React.FC<{
+  artifact: AiCreatedExtensionArtifact;
+  onOpenAutomation: () => void;
+}> = ({ artifact, onOpenAutomation }) => {
+  const [running, setRunning] = useState(false);
+  const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const runNow = async () => {
+    setRunning(true);
+    setOutcome(null);
+    try {
+      const tasks = await window.fdc.runAutomationTaskNow(artifact.id);
+      const task = tasks.find((t) => t.id === artifact.id);
+      setOutcome({ ok: task?.lastRunStatus === 'success', text: task?.lastRunSummary ?? '运行结束' });
+    } catch (err) {
+      setOutcome({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-[var(--dsw-brand)]/45 bg-[var(--dsw-brand-soft)] p-4 space-y-2 text-xs">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Clock size={13} className="text-[var(--dsw-brand)]" />
+            <span className="text-sm font-bold">{artifact.title}</span>
+            <span className="text-[var(--dsw-label-secondary)]">
+              {artifact.scheduleSummary} · {artifact.stepCount ?? 0} 个步骤
+            </span>
+          </div>
+          <p className="text-[var(--dsw-label-secondary)]">{artifact.description}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            className="dsh-btn dsh-btn-primary !h-7 !text-xs"
+            disabled={running}
+            onClick={() => void runNow()}
+          >
+            {running ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
+            <span>{running ? '运行中...' : '立即运行'}</span>
+          </button>
+          <button className="dsh-btn !h-7 !text-xs" onClick={onOpenAutomation}>
+            在自动化任务中编辑
+          </button>
+        </div>
+      </div>
+      {(outcome || artifact.dryRunSummary) && (
+        <p className={outcome && !outcome.ok ? 'text-red-500' : 'text-[var(--dsw-label-secondary)]'}>
+          {outcome ? outcome.text : `试跑：${artifact.dryRunSummary}`}
+        </p>
+      )}
     </div>
   );
 };
@@ -1110,6 +1183,7 @@ const SessionDeliverableCard: React.FC<{
                   {pick.riskNote}
                 </div>
               )}
+              <PinganInsightInline thscode={pick.thscode} />
             </div>
           );
         })}

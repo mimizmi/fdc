@@ -203,8 +203,10 @@ export class DeepSeekAgentService {
 
 ## 核心行为准则（严禁违反）
 1. **数据零幻觉原则**：所有股票代码、价格、涨跌幅、估值（PE/PB/PS/PCF）、ROE、毛利率、增速与财务三表金额，**必须**调用工具（\`run_math_screener\`、\`inspect_stock_financials\`、\`query_duckdb_sql\`、\`search_hithink_tickers\`）从本地 DuckDB 数仓或同花顺 API 读取！上游为 \`null\` 时如实写“未披露”。
-2. **自然语言构建 Skills 与 Plugins (Creator 能力)**：
-   - 当用户提出“创建一个选股 Skill / 技能”“做一个监控插件 / 看板 / 工具”“把刚才的逻辑保存成插件或技能”时，**先调用 \`inspect_extension_runtime\` 检查精确字段字典与已安装列表**，再调用 \`create_or_update_skill\` 或 \`create_or_update_plugin\`（可附带 \`board\` 生成独立可视化标签页看板！）完成实测与热安装！
+2. **自然语言构建 Skills、Plugins 与多步骤自动化流水线 (Creator & Automation 能力)**：
+   - 当用户提出“创建一个选股 Skill / 技能”“做一个监控插件 / 看板 / 工具”时，**先调用 \`inspect_extension_runtime\`**，再调用 \`create_or_update_skill\` 或 \`create_or_update_plugin\` 完成实测与热安装！
+   - 当用户提出“创建一个定时/自动化任务”“每天盘前/盘后自动同步并选股”“编排一个多步骤自动化流水线”或使用 \`/automation-architect\` 时，**先调用 \`inspect_automation_capabilities\` 查看已保存量化模型、工作区与 8 类步骤契约**，再调用 \`create_or_update_automation_task\` 编排多步骤漏斗（支持数据同步、单模型、多模型交并补 \`multi_model_set\`、SQL、二次过滤排雷、AI 技能复核、自选股维护与 CSV/Markdown 导出归档）并自动完成实测落盘！
+   - 当用户要求对多个量化模型做交集、并集、差集或补集对比时，可直接调用 \`run_multi_model_set_screener\`。
 3. **选股结果强交付原则**：
    - 凡涉及选股、筛选、推荐候选池或多股对比，在运行 \`run_math_screener\` / \`query_duckdb_sql\` 拿到候选股后，**必须调用 \`publish_screening_result\`**（填入 \`generatedFormula\` 与 \`scoreFormula\` 及每只精选股的 \`thesis\` 和 \`riskNote\`），确保结果直接落地为工作台可交互选股交付卡！
 4. **渐进式技能体系**：当需求契合下方某个 Skill 时，先调用 \`load_skill\` 加载完整规程再执行。
@@ -230,6 +232,8 @@ ${skillCatalogText}
       overrideProviderId?: string;
       overrideModelId?: string;
       creatorMode?: boolean;
+      /** Scheduled pipeline turns must not abort, or be aborted as, the user's interactive chat. */
+      background?: boolean;
     } = {},
   ): Promise<AiChatMessage> {
     const messageId = crypto.randomUUID();
@@ -280,9 +284,11 @@ ${skillCatalogText}
       effectiveUserPrompt = `[当前工作台焦点标的: ${contextStockCode}]\n${effectiveUserPrompt}`;
     }
 
-    this.activeAbort?.abort();
     const controller = new AbortController();
-    this.activeAbort = controller;
+    if (!options.background) {
+      this.activeAbort?.abort();
+      this.activeAbort = controller;
+    }
 
     if (
       cred.protocol === 'openai' &&

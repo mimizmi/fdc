@@ -14,6 +14,8 @@ import { MathScreenerEngine } from '../screener/math-engine';
 import { JsonStateStore } from '../security/secret-store';
 import { ThsAccountPool } from '../ths/account-pool';
 import { ThsSyncService } from '../ths/sync-service';
+import type { AutomationSchedulerService } from '../automation/automation-scheduler';
+import { formatScheduleSummary } from '../automation/automation-scheduler';
 import { SkillRegistry } from './skill-registry';
 
 export interface ToolExecutionContext {
@@ -71,6 +73,7 @@ export class PluginRegistry {
   private pool: ThsAccountPool;
   private syncService: ThsSyncService;
   private skills: SkillRegistry;
+  private automationService: AutomationSchedulerService | null = null;
   private onExtensionsChanged?: () => void;
 
   constructor(deps: {
@@ -101,6 +104,10 @@ export class PluginRegistry {
 
   setExtensionsChangedListener(cb: () => void): void {
     this.onExtensionsChanged = cb;
+  }
+
+  setAutomationService(automation: AutomationSchedulerService): void {
+    this.automationService = automation;
   }
 
   getUserPluginsDir(): string {
@@ -291,6 +298,86 @@ export class PluginRegistry {
                 limit_up_days: r.limit_up_days,
                 org_net_value: r.org_net_value,
                 hot_rank: r.hot_rank,
+              })),
+            };
+          },
+        },
+        {
+          name: 'run_multi_model_set_screener',
+          description:
+            '对多个已保存的无 AI 量化数学模型执行集合代数运算：交集 (intersect, A∩B)、并集 (union, A∪B)、差集 (difference, 主模型A排除B)、全市场补集 (complement, U-A)、异或集 (symmetric_diff) 或 K-of-N 投票共振 (at_least_k)，并将结果实时同步到右侧工作台表格。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              operator: {
+                type: 'string',
+                enum: ['intersect', 'union', 'difference', 'complement', 'symmetric_diff', 'at_least_k'],
+                description: '集合运算符：intersect(交集)/union(并集)/difference(主模型A减去其余模型)/complement(补集)/symmetric_diff(单模型独有)/at_least_k(至少命中K个模型)',
+              },
+              modelIds: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '参与运算的数学模型 ID 数组（可通过 inspect_automation_capabilities 查看全部模型 ID），如 ["builtin-value-moat", "builtin-vwap-volume-flow"]',
+              },
+              primaryModelId: {
+                type: 'string',
+                description: '差集 (A - B) 或主模型打分策略下的主模型 A 的 ID（默认取 modelIds[0]）',
+              },
+              minHitCount: {
+                type: 'number',
+                description: '当 operator 为 at_least_k 时要求的最小命中模型数 K（如 2）',
+              },
+              scoreStrategy: {
+                type: 'string',
+                enum: ['equal_avg', 'weighted_sum', 'primary_model', 'hit_count_first'],
+                description: '综合打分聚合策略，默认 equal_avg 或 hit_count_first',
+              },
+              limit: {
+                type: 'number',
+                description: '返回条数上限，默认 20',
+              },
+            },
+            required: ['operator', 'modelIds'],
+          },
+          execute: async (args, ctx) => {
+            const ids: string[] = Array.isArray(args.modelIds) ? args.modelIds.map(String) : [];
+            const operator = (args.operator || 'intersect') as import('../../shared/types').MultiModelSetOperator;
+            const res = await this.mathEngine.executeSetOperation({
+              operator,
+              primaryModelId: String(args.primaryModelId || ids[0] || ''),
+              models: ids.map((id) => ({ modelId: id, weight: 1 })),
+              minHitCount: args.minHitCount ? Number(args.minHitCount) : undefined,
+              scoreStrategy: (args.scoreStrategy || 'equal_avg') as import('../../shared/types').MultiModelScoreStrategy,
+              sortBy: 'model_score',
+              sortOrder: 'DESC',
+              limit: Math.min(50, Math.max(1, Number(args.limit ?? 20))),
+            });
+            if (!res.ok) return { ok: false, error: res.error };
+
+            if (res.rows.length > 0) {
+              ctx.onExecutedScreening?.({
+                filterFormula: '',
+                scoreFormula: '',
+                totalMatched: res.totalMatched,
+                rows: res.rows,
+              });
+            }
+            return {
+              ok: true,
+              operator,
+              totalMatched: res.totalMatched,
+              breakdown: res.breakdown,
+              candidates: res.rows.map((r) => ({
+                thscode: r.thscode,
+                name: r.name,
+                industry: r.industry,
+                model_score: r.model_score,
+                matchedModels: res.attributions[r.thscode]?.matchedModelNames ?? [],
+                close: r.close,
+                vwap_20d: r.vwap_20d !== null ? Number(r.vwap_20d.toFixed(2)) : null,
+                pe_ttm: r.pe_ttm,
+                roe: r.roe,
+                net_profit_yoy: r.net_profit_yoy,
               })),
             };
           },
@@ -1111,6 +1198,441 @@ export class PluginRegistry {
             ctx.onExtensionsMutated?.();
             this.onExtensionsChanged?.();
             return { ok: true, removed: args.id };
+          },
+        },
+      ],
+    );
+
+    // 7. Natural-Language Multi-Step Automation Pipeline Builder Plugin
+    this.registerPlugin(
+      {
+        id: '@fdc/plugin-automation-builder',
+        name: 'DSH 多步骤自动化流水线编排插件',
+        version: '1.0.0',
+        author: 'FDC Automation',
+        description: '允许 AI 通过自然语言查询已保存量化模型、工作区与步骤契约，实测漏斗命中率，并创建或管理多步骤定时投研自动化流水线。',
+        category: 'workflow',
+        builtIn: true,
+      },
+      [
+        {
+          name: 'inspect_automation_capabilities',
+          description:
+            '编排多步骤自动化任务前必调：获取所有已保存的无 AI 数学模型 (ID与名称)、多模型组合、已安装 Skills、可用步骤类型契约以及当前已存在的自动化任务列表。',
+          parametersSchema: { type: 'object', properties: {} },
+          execute: async () => ({
+            supportedStepKinds: [
+              {
+                kind: 'ths_sync',
+                description: '同步同花顺官方公开数据',
+                syncKinds: [
+                  'auto_kline_sync',
+                  'snapshots',
+                  'auction_snapshot',
+                  'special_market_data',
+                  'ths_indices_sectors',
+                  'financials_batch',
+                  'single_stock_deep_pool',
+                ],
+              },
+              {
+                kind: 'math_model',
+                description: '运行已保存 mathModelId 或内联 filterFormula/scoreFormula，支持 inputScope=full_market|watchlist|previous_pool 与 topN',
+              },
+              {
+                kind: 'multi_model_set',
+                description: '多模型集合运算：setOperator=intersect|union|difference|complement|symmetric_diff|at_least_k，传入 setModelIds 数组与可选 primaryModelId',
+              },
+              {
+                kind: 'duckdb_sql',
+                description: '执行自定义只读 DuckDB SQL 提取候选池 (需返回 thscode 列)',
+              },
+              {
+                kind: 'pool_filter',
+                description: '对上一步候选池做二次公式排雷过滤、重排序并取 topN',
+              },
+              {
+                kind: 'ai_skill_research',
+                description: '将上一步精筛出的候选池喂给指定 skillCommand 与 prompt 进行 AI 深度研判并归档会话',
+              },
+              {
+                kind: 'watchlist_update',
+                description: '自动维护自选股池：watchlistOp=add|replace|remove, topN',
+              },
+              {
+                kind: 'export_archive',
+                description: '导出结果至目标工作区：exportFormats 支持 ["csv", "markdown", "workspace_session"]',
+              },
+            ],
+            supportedFrequencies: [
+              'weekdays',
+              'daily',
+              'weekly_days',
+              'interval_minutes',
+              'interval_hours',
+              'manual',
+            ],
+            mathModels: this.mathEngine.listModels().map((m) => ({
+              id: m.id,
+              name: m.name,
+              category: m.category,
+              builtIn: Boolean(m.builtIn),
+              description: m.description,
+            })),
+            savedCombinations: this.mathEngine.listCombinations().map((c) => ({
+              id: c.id,
+              name: c.name,
+              operator: c.request.operator,
+            })),
+            installedSkills: this.skills
+              .listSummaries()
+              .filter((s) => s.enabled)
+              .map((s) => ({
+                name: s.name,
+                slashCommand: s.slashCommand,
+                title: s.title,
+              })),
+            existingAutomationTasks: (this.automationService?.listTasks() ?? []).map((t) => ({
+              id: t.id,
+              name: t.name,
+              enabled: t.enabled,
+              schedule: formatScheduleSummary(t),
+              stepCount: this.automationService?.resolveSteps(t).length ?? 1,
+              lastRunSummary: t.lastRunSummary,
+            })),
+          }),
+        },
+        {
+          name: 'create_or_update_automation_task',
+          description:
+            '通过自然语言创建或更新一条支持多步骤漏斗传递的自动化流水线任务！保存前会自动在本地 DuckDB 执行 Dry-Run 漏斗实测，验证所有公式/集合运算/SQL无误并返回每步命中股数。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: '可选：更新已有自动化任务时传入其 id；新建时留空自动生成',
+              },
+              name: {
+                type: 'string',
+                description: '自动化任务名称，如「交易日15:35 白马∩VWAP交集排雷与日报导出」',
+              },
+              description: {
+                type: 'string',
+                description: '任务用途与多步骤流水线逻辑简述',
+              },
+              enabled: {
+                type: 'boolean',
+                description: '是否创建后立即开启定时调度（默认 true）',
+              },
+              frequency: {
+                type: 'string',
+                enum: ['weekdays', 'daily', 'weekly_days', 'interval_minutes', 'interval_hours', 'manual'],
+                description: '调度频率：weekdays(每个交易日)/daily(每天)/weekly_days(指定星期几)/interval_minutes(按分钟轮询)/interval_hours(按小时轮询)/manual(仅手动一键运行)',
+              },
+              timeOfDay: {
+                type: 'string',
+                description: '触发时刻（Asia/Shanghai），支持单时点如 "15:35" 或一日多时点逗号分隔如 "09:26, 14:50, 15:35"',
+              },
+              daysOfWeek: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '当 frequency=weekly_days 时指定星期几（1=周一 ... 5=周五）',
+              },
+              intervalMinutes: {
+                type: 'number',
+                description: '当 frequency=interval_minutes 时的间隔分钟数（如 30）',
+              },
+              intervalHours: {
+                type: 'number',
+                description: '当 frequency=interval_hours 时的间隔小时数（如 2）',
+              },
+              onlyTradingHours: {
+                type: 'boolean',
+                description: '按间隔轮询时是否仅限 A 股交易时段 (周一至周五 09:15-15:10) 触发',
+              },
+              steps: {
+                type: 'array',
+                description: '按顺序执行的多步骤流水线数组（上一步产出的股票池可被下一步 inputScope="previous_pool" 继续精筛或用于自选/AI/导出）',
+                items: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string', description: '该步骤的清晰中文标题' },
+                    kind: {
+                      type: 'string',
+                      enum: [
+                        'ths_sync',
+                        'math_model',
+                        'multi_model_set',
+                        'duckdb_sql',
+                        'pool_filter',
+                        'ai_skill_research',
+                        'watchlist_update',
+                        'export_archive',
+                      ],
+                    },
+                    when: {
+                      type: 'string',
+                      enum: ['always', 'if_pool_non_empty', 'if_pool_empty'],
+                      description: '条件分支控制，默认 always',
+                    },
+                    onError: {
+                      type: 'string',
+                      enum: ['abort', 'continue'],
+                      description: '出错策略：同步步骤建议 continue，核心筛选步骤建议 abort',
+                    },
+                    syncKind: {
+                      type: 'string',
+                      description: 'ths_sync 专用：auto_kline_sync | snapshots | auction_snapshot | special_market_data | ths_indices_sectors | financials_batch | single_stock_deep_pool',
+                    },
+                    syncScope: {
+                      type: 'string',
+                      enum: ['watchlist', 'top200', 'all'],
+                    },
+                    inputScope: {
+                      type: 'string',
+                      enum: ['full_market', 'watchlist', 'previous_pool'],
+                      description: '输入股票池范围：full_market(全市场) / watchlist(自选股) / previous_pool(承接上一步命中池做漏斗精筛)',
+                    },
+                    mathModelId: {
+                      type: 'string',
+                      description: 'math_model 专用：绑定已保存数学模型 ID（可留空仅用内联公式）',
+                    },
+                    filterFormula: {
+                      type: 'string',
+                      description: 'math_model 或 pool_filter 专用：数学过滤公式 DSL',
+                    },
+                    scoreFormula: {
+                      type: 'string',
+                      description: 'math_model 或 pool_filter 专用：横截面打分公式 DSL',
+                    },
+                    setOperator: {
+                      type: 'string',
+                      enum: ['intersect', 'union', 'difference', 'complement', 'symmetric_diff', 'at_least_k'],
+                      description: 'multi_model_set 专用：集合运算符',
+                    },
+                    primaryModelId: {
+                      type: 'string',
+                      description: 'multi_model_set 专用：差集 (A-B) 中的主模型 A ID',
+                    },
+                    setModelIds: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      description: 'multi_model_set 专用：参与集合运算的模型 ID 数组（至少 2 个，complement 可 1 个）',
+                    },
+                    minHitCount: {
+                      type: 'number',
+                      description: 'multi_model_set 在 at_least_k 模式下至少命中的模型数 K',
+                    },
+                    scoreStrategy: {
+                      type: 'string',
+                      enum: ['equal_avg', 'weighted_sum', 'primary_model', 'hit_count_first'],
+                    },
+                    customSql: {
+                      type: 'string',
+                      description: 'duckdb_sql 专用：只读 DuckDB SELECT 语句（需包含 thscode 列）',
+                    },
+                    sortBy: { type: 'string' },
+                    sortOrder: { type: 'string', enum: ['DESC', 'ASC'] },
+                    topN: {
+                      type: 'number',
+                      description: '当前步骤保留并向下游传递的最大股票数量（如初筛 30，终筛 10）',
+                    },
+                    watchlistOp: {
+                      type: 'string',
+                      enum: ['add', 'replace', 'remove'],
+                      description: 'watchlist_update 专用：add(加入自选)/replace(替换自选)/remove(移出自选)',
+                    },
+                    skillCommand: {
+                      type: 'string',
+                      description: 'ai_skill_research 专用：调用的斜杠技能如 /forensics-audit 或 /value-moat',
+                    },
+                    prompt: {
+                      type: 'string',
+                      description: 'ai_skill_research 专用：针对候选池的分析指令',
+                    },
+                    targetWorkspaceId: {
+                      type: 'string',
+                      description: 'ai_skill_research 或 export_archive 专用：归档目标工作区 ID（留空默认首个工作区）',
+                    },
+                    exportFormats: {
+                      type: 'array',
+                      items: {
+                        type: 'string',
+                        enum: ['csv', 'markdown', 'workspace_session'],
+                      },
+                      description: 'export_archive 专用：导出格式数组，如 ["csv", "markdown"]',
+                    },
+                    fileNamePrefix: {
+                      type: 'string',
+                      description: 'export_archive 专用：导出文件名前缀，如 "daily-resonance"',
+                    },
+                  },
+                  required: ['name', 'kind'],
+                },
+              },
+            },
+            required: ['name', 'frequency', 'steps'],
+          },
+          execute: async (args, ctx) => {
+            if (!this.automationService) {
+              return { ok: false, error: '自动化调度引擎尚未就绪' };
+            }
+            const rawSteps: any[] = Array.isArray(args.steps) ? args.steps : [];
+            if (rawSteps.length === 0) {
+              return { ok: false, error: '请至少编排 1 个流水线步骤 (steps)' };
+            }
+
+            const steps: import('../../shared/types').AutomationPipelineStep[] = rawSteps.map(
+              (s, idx) => ({
+                id: String(s.id || `st-${idx + 1}-${Math.random().toString(36).slice(2, 6)}`),
+                name: String(s.name || `步骤 #${idx + 1}`),
+                kind: s.kind,
+                enabled: s.enabled !== false,
+                when: s.when || 'always',
+                onError: s.onError,
+                syncKind: s.syncKind,
+                syncScope: s.syncScope,
+                inputScope: s.inputScope,
+                mathModelId: s.mathModelId,
+                filterFormula: s.filterFormula,
+                scoreFormula: s.scoreFormula,
+                setOperator: s.setOperator,
+                primaryModelId: s.primaryModelId,
+                setModelIds: Array.isArray(s.setModelIds) ? s.setModelIds.map(String) : undefined,
+                minHitCount: s.minHitCount !== undefined ? Number(s.minHitCount) : undefined,
+                scoreStrategy: s.scoreStrategy,
+                customSql: s.customSql,
+                sortBy: s.sortBy,
+                sortOrder: s.sortOrder === 'ASC' ? 'ASC' : 'DESC',
+                topN: s.topN !== undefined ? Number(s.topN) : undefined,
+                watchlistOp: s.watchlistOp,
+                skillCommand: s.skillCommand,
+                prompt: s.prompt,
+                targetWorkspaceId: s.targetWorkspaceId,
+                exportFormats: Array.isArray(s.exportFormats) ? s.exportFormats : undefined,
+                fileNamePrefix: s.fileNamePrefix,
+              }),
+            );
+
+            const taskName = String(args.name || '多步骤自动化投研流水线');
+            // Dry-run validate all deterministic steps on live DuckDB before saving!
+            const dryRes = await this.automationService.executePipelineSteps(taskName, steps, {
+              dryRun: true,
+            });
+            if (!dryRes.ok) {
+              return {
+                ok: false,
+                error: `流水线在本地 DuckDB 试跑校验未通过，请修正对应步骤后重试: ${dryRes.error}`,
+                traces: dryRes.traces,
+              };
+            }
+
+            const taskId = args.id
+              ? String(args.id)
+              : `auto-${Math.random().toString(36).slice(2, 10)}`;
+            const allTasks = this.automationService.upsertTask({
+              id: taskId,
+              name: taskName,
+              description: args.description ? String(args.description) : undefined,
+              enabled: args.enabled !== false,
+              frequency: args.frequency || 'weekdays',
+              timeOfDay: String(args.timeOfDay || '15:35'),
+              daysOfWeek: Array.isArray(args.daysOfWeek) ? args.daysOfWeek.map(Number) : undefined,
+              intervalMinutes:
+                args.intervalMinutes !== undefined ? Number(args.intervalMinutes) : undefined,
+              intervalHours:
+                args.intervalHours !== undefined ? Number(args.intervalHours) : undefined,
+              onlyTradingHours: Boolean(args.onlyTradingHours),
+              actionKind: 'multi_step_pipeline',
+              steps,
+            });
+            const saved = allTasks.find((t) => t.id === taskId) ?? allTasks[0];
+            const schedText = formatScheduleSummary(saved);
+
+            const artifact: AiCreatedExtensionArtifact = {
+              kind: 'automation',
+              id: saved.id,
+              title: saved.name,
+              description:
+                saved.description ||
+                steps.map((s, idx) => `${idx + 1}.${s.name}`).join(' → '),
+              stepCount: steps.length,
+              scheduleSummary: schedText,
+              dryRunSummary: dryRes.summary,
+              filePath: this.automationService.getStoreFilePath(),
+              createdAt: Date.now(),
+            };
+            ctx.onExtensionCreated?.(artifact);
+
+            if (dryRes.finalRows.length > 0) {
+              ctx.onExecutedScreening?.({
+                filterFormula: '',
+                scoreFormula: '',
+                totalMatched: dryRes.finalRows.length,
+                rows: dryRes.finalRows.slice(0, 50),
+              });
+            }
+
+            return {
+              ok: true,
+              task: {
+                id: saved.id,
+                name: saved.name,
+                enabled: saved.enabled,
+                schedule: schedText,
+                stepCount: steps.length,
+              },
+              dryRunSummary: dryRes.summary,
+              stepTraces: dryRes.traces,
+            };
+          },
+        },
+        {
+          name: 'manage_automation_task',
+          description: '对已有的自动化流水线执行立即运行 (run_now)、试跑校验 (dry_run)、启停切换 (toggle) 或删除 (delete)。',
+          parametersSchema: {
+            type: 'object',
+            properties: {
+              taskId: { type: 'string', description: '自动化任务 ID' },
+              action: {
+                type: 'string',
+                enum: ['run_now', 'dry_run', 'enable', 'disable', 'delete'],
+              },
+            },
+            required: ['taskId', 'action'],
+          },
+          execute: async (args) => {
+            if (!this.automationService) {
+              return { ok: false, error: '自动化调度引擎尚未就绪' };
+            }
+            const id = String(args.taskId ?? '');
+            const act = String(args.action ?? 'dry_run');
+            const found = this.automationService.listTasks().find((t) => t.id === id);
+            if (!found) {
+              return { ok: false, error: `未找到自动化任务: ${id}` };
+            }
+            if (act === 'delete') {
+              this.automationService.deleteTask(id);
+              return { ok: true, deleted: id };
+            }
+            if (act === 'enable' || act === 'disable') {
+              this.automationService.toggleTask(id, act === 'enable');
+              return { ok: true, taskId: id, enabled: act === 'enable' };
+            }
+            if (act === 'dry_run') {
+              const steps = this.automationService.resolveSteps(found);
+              return this.automationService.executePipelineSteps(found.name, steps, {
+                dryRun: true,
+              });
+            }
+            const after = await this.automationService.runTaskNow(id);
+            const updated = after.find((t) => t.id === id);
+            return {
+              ok: updated?.lastRunStatus === 'success',
+              summary: updated?.lastRunSummary,
+              traces: updated?.lastStepTraces,
+            };
           },
         },
       ],
