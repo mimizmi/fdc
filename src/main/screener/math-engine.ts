@@ -3,7 +3,12 @@ import { BUILTIN_MATH_MODELS, FACTOR_CATALOG } from '../../shared/factors';
 import type {
   MathScreenerRequest,
   MathScreenerResponse,
+  ModelSetAttribution,
+  MultiModelBreakdownItem,
+  MultiModelSetRequest,
+  MultiModelSetResponse,
   SavedMathModel,
+  SavedModelCombination,
   StockFactorRow,
   VisualCondition,
 } from '../../shared/types';
@@ -475,22 +480,94 @@ function validateReadOnlySql(rawSql: string): string {
   return cleaned;
 }
 
+function quoteThscodes(codes: string[] | undefined): string[] {
+  return (codes ?? [])
+    .map((c) => c.trim().toUpperCase())
+    .filter((c) => /^[0-9A-Z.]+$/.test(c))
+    .map((c) => `'${c}'`);
+}
+
+const BUILTIN_COMBINATIONS: SavedModelCombination[] = [
+  {
+    id: 'combo-moat-vwap-resonance',
+    name: '护城河白马 ∩ VWAP机构资金共振',
+    description: '同时满足高ROE低估值基本面护城河与收盘站稳20日VWAP机构成本线的攻守兼备标的。',
+    updatedAt: 1735430400000,
+    request: {
+      operator: 'intersect',
+      primaryModelId: 'builtin-value-moat',
+      models: [
+        { modelId: 'builtin-value-moat', weight: 1 },
+        { modelId: 'builtin-vwap-volume-flow', weight: 1 },
+      ],
+      scoreStrategy: 'equal_avg',
+      sortBy: 'model_score',
+      sortOrder: 'DESC',
+      limit: 100,
+    },
+  },
+  {
+    id: 'combo-growth-union-tech',
+    name: 'GARP成长 ∪ 硬科技高研发龙头 (并集优选)',
+    description: '合并GARP合理估值成长池与高研发硬科技龙头池，按命中模型数与综合分排序。',
+    updatedAt: 1735430400000,
+    request: {
+      operator: 'union',
+      primaryModelId: 'builtin-garp-growth',
+      models: [
+        { modelId: 'builtin-garp-growth', weight: 1 },
+        { modelId: 'builtin-tech-rd-leader', weight: 1 },
+      ],
+      scoreStrategy: 'hit_count_first',
+      sortBy: 'model_score',
+      sortOrder: 'DESC',
+      limit: 100,
+    },
+  },
+  {
+    id: 'combo-momentum-diff-value',
+    name: '均线多头趋势 − 传统低估白马 (纯弹性差集)',
+    description: '从技术面均线多头突破池中剔除传统白马股，聚焦纯趋势弹性标的 (A - B 差集示范)。',
+    updatedAt: 1735430400000,
+    request: {
+      operator: 'difference',
+      primaryModelId: 'builtin-trend-breakout',
+      models: [
+        { modelId: 'builtin-trend-breakout', weight: 1 },
+        { modelId: 'builtin-value-moat', weight: 1 },
+      ],
+      scoreStrategy: 'primary_model',
+      sortBy: 'model_score',
+      sortOrder: 'DESC',
+      limit: 100,
+    },
+  },
+];
+
 export class MathScreenerEngine {
   private db: FdcDuckDB;
-  private modelStore: JsonStateStore<{ models: SavedMathModel[] }>;
+  private modelStore: JsonStateStore<{
+    models: SavedMathModel[];
+    combinations?: SavedModelCombination[];
+  }>;
 
   constructor(db: FdcDuckDB, dataDir: string) {
     this.db = db;
-    this.modelStore = new JsonStateStore<{ models: SavedMathModel[] }>(
-      dataDir,
-      'saved-math-models.json',
-      { models: [] },
-    );
+    this.modelStore = new JsonStateStore<{
+      models: SavedMathModel[];
+      combinations?: SavedModelCombination[];
+    }>(dataDir, 'saved-math-models.json', { models: [], combinations: [] });
   }
 
   listModels(): SavedMathModel[] {
-    const custom = this.modelStore.get().models;
-    return [...BUILTIN_MATH_MODELS, ...custom];
+    const custom = this.modelStore.get().models ?? [];
+    const pinnedCustom = custom.filter((m) => m.pinned);
+    const regularCustom = custom.filter((m) => !m.pinned);
+    return [...pinnedCustom, ...regularCustom, ...BUILTIN_MATH_MODELS];
+  }
+
+  getModelById(id: string): SavedMathModel | undefined {
+    return this.listModels().find((m) => m.id === id);
   }
 
   saveModel(input: {
@@ -498,18 +575,25 @@ export class MathScreenerEngine {
     name: string;
     description?: string;
     category?: SavedMathModel['category'];
+    pinned?: boolean;
+    sourceBuiltInId?: string;
     request: MathScreenerRequest;
   }): SavedMathModel {
-    const existing = this.modelStore.get().models;
-    const isBuiltIn = BUILTIN_MATH_MODELS.some((m) => m.id === input.id);
-    const id = input.id && !isBuiltIn ? input.id : `custom-${crypto.randomUUID().slice(0, 8)}`;
+    const state = this.modelStore.get();
+    const existing = state.models ?? [];
+    const builtInMatch = BUILTIN_MATH_MODELS.find((m) => m.id === input.id);
+    const prevCustom = existing.find((m) => m.id === input.id);
+    const id =
+      input.id && !builtInMatch ? input.id : `custom-${crypto.randomUUID().slice(0, 8)}`;
 
     const model: SavedMathModel = {
       id,
       name: input.name.trim() || '未命名量化模型',
-      description: input.description?.trim() || '',
-      category: input.category ?? 'custom',
+      description: input.description?.trim() ?? prevCustom?.description ?? '',
+      category: input.category ?? prevCustom?.category ?? builtInMatch?.category ?? 'custom',
       builtIn: false,
+      pinned: input.pinned ?? prevCustom?.pinned ?? false,
+      sourceBuiltInId: input.sourceBuiltInId ?? (builtInMatch ? builtInMatch.id : prevCustom?.sourceBuiltInId),
       request: input.request,
       updatedAt: Date.now(),
     };
@@ -517,14 +601,130 @@ export class MathScreenerEngine {
     const next = existing.some((m) => m.id === id)
       ? existing.map((m) => (m.id === id ? model : m))
       : [model, ...existing];
-    this.modelStore.update({ models: next });
+    this.modelStore.update({ ...state, models: next });
     return model;
   }
 
+  updateModelMeta(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      category?: SavedMathModel['category'];
+      pinned?: boolean;
+    },
+  ): SavedMathModel {
+    const state = this.modelStore.get();
+    const existing = state.models ?? [];
+    const customTarget = existing.find((m) => m.id === id);
+    if (customTarget) {
+      const updated: SavedMathModel = {
+        ...customTarget,
+        name: patch.name !== undefined ? patch.name.trim() || customTarget.name : customTarget.name,
+        description:
+          patch.description !== undefined ? patch.description.trim() : customTarget.description,
+        category: patch.category ?? customTarget.category,
+        pinned: patch.pinned !== undefined ? patch.pinned : customTarget.pinned,
+        updatedAt: Date.now(),
+      };
+      this.modelStore.update({
+        ...state,
+        models: existing.map((m) => (m.id === id ? updated : m)),
+      });
+      return updated;
+    }
+
+    // If user renames or pins a built-in model, seamlessly clone it as an editable custom model
+    const builtInTarget = BUILTIN_MATH_MODELS.find((m) => m.id === id);
+    if (!builtInTarget) {
+      throw new Error(`未找到模型: ${id}`);
+    }
+    return this.saveModel({
+      name: patch.name?.trim() || `${builtInTarget.name} (自定义)`,
+      description: patch.description ?? builtInTarget.description,
+      category: patch.category ?? builtInTarget.category,
+      pinned: patch.pinned ?? false,
+      sourceBuiltInId: builtInTarget.id,
+      request: builtInTarget.request,
+    });
+  }
+
+  duplicateModel(id: string, customName?: string): SavedMathModel {
+    const src = this.getModelById(id);
+    if (!src) throw new Error(`未找到要复制的模型: ${id}`);
+    return this.saveModel({
+      name: customName?.trim() || `${src.name} (副本)`,
+      description: src.description,
+      category: src.category,
+      pinned: false,
+      sourceBuiltInId: src.builtIn ? src.id : src.sourceBuiltInId,
+      request: JSON.parse(JSON.stringify(src.request)) as MathScreenerRequest,
+    });
+  }
+
   deleteModel(id: string): void {
-    const existing = this.modelStore.get().models;
+    const state = this.modelStore.get();
+    const existing = state.models ?? [];
     this.modelStore.update({
+      ...state,
       models: existing.filter((m) => m.id !== id),
+    });
+  }
+
+  listCombinations(): SavedModelCombination[] {
+    const custom = this.modelStore.get().combinations ?? [];
+    return [...custom, ...BUILTIN_COMBINATIONS];
+  }
+
+  saveCombination(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    request: MultiModelSetRequest;
+  }): SavedModelCombination {
+    const state = this.modelStore.get();
+    const existing = state.combinations ?? [];
+    const isBuiltIn = BUILTIN_COMBINATIONS.some((c) => c.id === input.id);
+    const id = input.id && !isBuiltIn ? input.id : `combo-${crypto.randomUUID().slice(0, 8)}`;
+    const combo: SavedModelCombination = {
+      id,
+      name: input.name.trim() || '未命名多模型组合',
+      description: input.description?.trim() || '',
+      request: input.request,
+      updatedAt: Date.now(),
+    };
+    const next = existing.some((c) => c.id === id)
+      ? existing.map((c) => (c.id === id ? combo : c))
+      : [combo, ...existing];
+    this.modelStore.update({ ...state, combinations: next });
+    return combo;
+  }
+
+  deleteCombination(id: string): void {
+    const state = this.modelStore.get();
+    const existing = state.combinations ?? [];
+    this.modelStore.update({
+      ...state,
+      combinations: existing.filter((c) => c.id !== id),
+    });
+  }
+
+  /**
+   * Custom SQL may project only a few columns. Re-reads the full factor row for each code so the
+   * result table, exports and AI prompts see real values instead of nulls. Keeps order and score.
+   */
+  async hydrateRows(rows: StockFactorRow[]): Promise<StockFactorRow[]> {
+    const codes = quoteThscodes(rows.map((r) => r.thscode));
+    if (codes.length === 0) return rows;
+    const { rows: fullRows } = await this.db.queryRows<Record<string, unknown>>(
+      `SELECT * FROM v_stock_factors WHERE thscode IN (${codes.join(', ')})`,
+    );
+    const byCode = new Map(
+      fullRows.map((r) => [String(r.thscode), FdcDuckDB.normalizeFactorRow(r)]),
+    );
+    return rows.map((r) => {
+      const full = byCode.get(r.thscode.toUpperCase());
+      return full ? { ...full, model_score: r.model_score } : r;
     });
   }
 
@@ -533,7 +733,16 @@ export class MathScreenerEngine {
     try {
       if (req.mode === 'sql') {
         const safeSql = validateReadOnlySql(req.customSql ?? '');
-        const wrappedSql = `SELECT * FROM (${safeSql}) AS user_q LIMIT ${Math.max(1, Math.min(500, req.limit || 200))}`;
+        const scopeFilters: string[] = [];
+        if (req.onlyWatchlist) {
+          scopeFilters.push(`user_q.thscode IN (SELECT thscode FROM watchlist)`);
+        }
+        const scopedCodes = quoteThscodes(req.thscodes);
+        if (scopedCodes.length > 0) {
+          scopeFilters.push(`user_q.thscode IN (${scopedCodes.join(', ')})`);
+        }
+        const scopeSql = scopeFilters.length > 0 ? ` WHERE ${scopeFilters.join(' AND ')}` : '';
+        const wrappedSql = `SELECT * FROM (\n${safeSql}\n) AS user_q${scopeSql} LIMIT ${Math.max(1, Math.min(10000, req.limit || 200))}`;
         const { columns, rows } = await this.db.queryRows<Record<string, unknown>>(wrappedSql);
         const normalizedRows: StockFactorRow[] = rows
           .filter((r) => typeof r.thscode === 'string')
@@ -565,14 +774,9 @@ export class MathScreenerEngine {
           `(thscode ILIKE '%${q}%' OR name ILIKE '%${q}%' OR COALESCE(industry, '') ILIKE '%${q}%')`,
         );
       }
-      if (req.thscodes && req.thscodes.length > 0) {
-        const safeCodes = req.thscodes
-          .map((c) => c.trim().toUpperCase())
-          .filter((c) => /^[0-9A-Z.]+$/.test(c))
-          .map((c) => `'${c}'`);
-        if (safeCodes.length > 0) {
-          baseFilters.push(`thscode IN (${safeCodes.join(', ')})`);
-        }
+      const safeCodes = quoteThscodes(req.thscodes);
+      if (safeCodes.length > 0) {
+        baseFilters.push(`thscode IN (${safeCodes.join(', ')})`);
       }
 
       const condClauses = (req.conditions ?? [])
@@ -604,7 +808,7 @@ export class MathScreenerEngine {
             ? resolvedSort
             : 'turnover';
       const sortDir = req.sortOrder === 'ASC' ? 'ASC' : 'DESC';
-      const limit = Math.max(1, Math.min(1000, req.limit || 200));
+      const limit = Math.max(1, Math.min(10000, req.limit || 200));
 
       const fullSql = `
 WITH universe_scored AS (
@@ -646,6 +850,292 @@ LIMIT ${limit};`.trim();
         compiledSql: '',
         totalMatched: 0,
         rows: [],
+        summary: { avgChangePct: null, medianPe: null, medianRoe: null, avgRet20d: null },
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Executes algebraic Set Operations across multiple quantitative models:
+   * - intersect (A ∩ B ∩ ...)
+   * - union (A ∪ B ∪ ...)
+   * - difference (Primary A − (B ∪ C ...))
+   * - complement (Universe U − (A ∪ B ...))
+   * - symmetric_diff ((A ∪ B ...) − (hits >= 2), i.e., exclusive single-model hits)
+   * - at_least_k (K-of-N multi-model voting resonance)
+   */
+  async executeSetOperation(req: MultiModelSetRequest): Promise<MultiModelSetResponse> {
+    const started = performance.now();
+    try {
+      const catalog = this.listModels();
+      const dedupedSpecs: Array<{ model: SavedMathModel; weight: number }> = [];
+      const seenIds = new Set<string>();
+      for (const spec of req.models ?? []) {
+        if (!spec.modelId || seenIds.has(spec.modelId)) continue;
+        const found = catalog.find((m) => m.id === spec.modelId);
+        if (!found) {
+          throw new Error(`未找到参与集合运算的量化模型 ID: ${spec.modelId}`);
+        }
+        seenIds.add(spec.modelId);
+        dedupedSpecs.push({
+          model: found,
+          weight: Number.isFinite(Number(spec.weight)) && Number(spec.weight) > 0 ? Number(spec.weight) : 1,
+        });
+      }
+
+      if (dedupedSpecs.length === 0) {
+        throw new Error('请至少选择 1 个参与集合运算的量化模型');
+      }
+      if (req.operator !== 'complement' && dedupedSpecs.length < 2) {
+        throw new Error('交集、并集、差集、异或集与 K-of-N 共振至少需要选择 2 个不同的量化模型');
+      }
+
+      const primaryId =
+        req.primaryModelId && seenIds.has(req.primaryModelId)
+          ? req.primaryModelId
+          : dedupedSpecs[0].model.id;
+
+      // Evaluate each selected model across the full scoped universe (limit=10000 prevents truncation)
+      const perModelRuns = await Promise.all(
+        dedupedSpecs.map(async ({ model, weight }) => {
+          const scopedReq: MathScreenerRequest = {
+            ...model.request,
+            onlyWatchlist: req.onlyWatchlist || model.request.onlyWatchlist,
+            exchangeFilter: req.exchangeFilter || model.request.exchangeFilter,
+            searchQuery: req.searchQuery || model.request.searchQuery,
+            thscodes: req.thscodes && req.thscodes.length > 0 ? req.thscodes : model.request.thscodes,
+            limit: 10000,
+          };
+          const out = await this.execute(scopedReq);
+          if (!out.ok) {
+            throw new Error(`子模型「${model.name}」运行失败: ${out.error}`);
+          }
+          if (model.request.mode === 'sql') {
+            if (out.rows.length === 0 && out.totalMatched > 0) {
+              throw new Error(`子模型「${model.name}」的 SQL 缺少 thscode 列，无法参与集合运算`);
+            }
+            return { model, weight, out: { ...out, rows: await this.hydrateRows(out.rows) } };
+          }
+          return { model, weight, out };
+        }),
+      );
+
+      const breakdown: MultiModelBreakdownItem[] = perModelRuns.map(({ model, out }) => ({
+        modelId: model.id,
+        modelName: model.name,
+        matchedCount: out.rows.length,
+        role:
+          req.operator === 'difference'
+            ? model.id === primaryId
+              ? 'primary'
+              : 'excluded'
+            : req.operator === 'complement'
+              ? 'excluded'
+              : model.id === primaryId
+                ? 'primary'
+                : 'member',
+      }));
+
+      const rowMap = new Map<string, StockFactorRow>();
+      const attrMap = new Map<string, ModelSetAttribution>();
+      const weightByModelId = new Map<string, number>();
+      let totalWeightSum = 0;
+
+      for (const { model, weight, out } of perModelRuns) {
+        weightByModelId.set(model.id, weight);
+        totalWeightSum += weight;
+        for (const r of out.rows) {
+          if (!rowMap.has(r.thscode)) {
+            rowMap.set(r.thscode, r);
+          }
+          const existing = attrMap.get(r.thscode) ?? {
+            matchedModelIds: [],
+            matchedModelNames: [],
+            hitCount: 0,
+            perModelScores: {},
+          };
+          existing.matchedModelIds.push(model.id);
+          existing.matchedModelNames.push(model.name);
+          existing.hitCount += 1;
+          existing.perModelScores[model.id] = r.model_score ?? null;
+          attrMap.set(r.thscode, existing);
+        }
+      }
+
+      const modelCount = perModelRuns.length;
+      const minK = Math.max(1, Math.min(modelCount, Math.floor(Number(req.minHitCount) || 2)));
+      let matchedCodes: string[] = [];
+
+      if (req.operator === 'complement') {
+        const universeRes = await this.execute({
+          mode: 'hybrid',
+          logic: 'AND',
+          conditions: [],
+          filterFormula: '',
+          scoreFormula: '',
+          sortBy: 'turnover',
+          sortOrder: 'DESC',
+          onlyWatchlist: req.onlyWatchlist,
+          exchangeFilter: req.exchangeFilter,
+          searchQuery: req.searchQuery,
+          thscodes: req.thscodes,
+          limit: 10000,
+        });
+        if (!universeRes.ok) {
+          throw new Error(`基础股票池查询失败: ${universeRes.error}`);
+        }
+        for (const r of universeRes.rows) {
+          if (!attrMap.has(r.thscode)) {
+            rowMap.set(r.thscode, r);
+            attrMap.set(r.thscode, {
+              matchedModelIds: [],
+              matchedModelNames: [],
+              hitCount: 0,
+              perModelScores: {},
+            });
+            matchedCodes.push(r.thscode);
+          }
+        }
+      } else {
+        for (const [code, attr] of attrMap.entries()) {
+          switch (req.operator) {
+            case 'intersect':
+              if (attr.hitCount === modelCount) matchedCodes.push(code);
+              break;
+            case 'union':
+              if (attr.hitCount >= 1) matchedCodes.push(code);
+              break;
+            case 'difference': {
+              const inPrimary = attr.matchedModelIds.includes(primaryId);
+              const inOthers = attr.matchedModelIds.some((id) => id !== primaryId);
+              if (inPrimary && !inOthers) matchedCodes.push(code);
+              break;
+            }
+            case 'symmetric_diff':
+              if (attr.hitCount === 1) matchedCodes.push(code);
+              break;
+            case 'at_least_k':
+              if (attr.hitCount >= minK) matchedCodes.push(code);
+              break;
+          }
+        }
+      }
+
+      // Compute aggregated model_score for each matched row
+      const scoredRows: StockFactorRow[] = matchedCodes.map((code) => {
+        const baseRow = rowMap.get(code)!;
+        const attr = attrMap.get(code)!;
+        let compositeScore: number | null = null;
+
+        if (req.operator !== 'complement' && attr.hitCount > 0) {
+          const effScores = attr.matchedModelIds.map((id) => {
+            const raw = attr.perModelScores[id];
+            return raw !== null && raw !== undefined && Number.isFinite(raw) ? raw : 70.0;
+          });
+          const avgMatched = effScores.reduce((a, b) => a + b, 0) / effScores.length;
+
+          switch (req.scoreStrategy) {
+            case 'primary_model': {
+              const pScore = attr.perModelScores[primaryId];
+              compositeScore =
+                pScore !== null && pScore !== undefined && Number.isFinite(pScore)
+                  ? pScore
+                  : avgMatched;
+              break;
+            }
+            case 'weighted_sum': {
+              let weighted = 0;
+              for (const id of attr.matchedModelIds) {
+                const w = weightByModelId.get(id) ?? 1;
+                const s = attr.perModelScores[id];
+                weighted += w * (s !== null && s !== undefined && Number.isFinite(s) ? s : 70.0);
+              }
+              compositeScore = totalWeightSum > 0 ? weighted / totalWeightSum : avgMatched;
+              break;
+            }
+            case 'hit_count_first': {
+              compositeScore = (attr.hitCount / Math.max(1, modelCount)) * 50.0 + avgMatched * 0.5;
+              break;
+            }
+            case 'equal_avg':
+            default:
+              compositeScore = avgMatched;
+              break;
+          }
+        }
+
+        return {
+          ...baseRow,
+          model_score:
+            compositeScore !== null && Number.isFinite(compositeScore)
+              ? Number(compositeScore.toFixed(2))
+              : null,
+        };
+      });
+
+      const sortCol = (FIELD_ALIASES[req.sortBy ?? ''] ?? req.sortBy) || 'model_score';
+      const sortAsc = req.sortOrder === 'ASC';
+      scoredRows.sort((a, b) => {
+        const va = (a as unknown as Record<string, unknown>)[sortCol];
+        const vb = (b as unknown as Record<string, unknown>)[sortCol];
+        const na = typeof va === 'number' && Number.isFinite(va) ? va : null;
+        const nb = typeof vb === 'number' && Number.isFinite(vb) ? vb : null;
+        if (na === null && nb === null) return a.thscode.localeCompare(b.thscode);
+        if (na === null) return 1;
+        if (nb === null) return -1;
+        if (na !== nb) return sortAsc ? na - nb : nb - na;
+        return a.thscode.localeCompare(b.thscode);
+      });
+
+      const totalMatched = scoredRows.length;
+      const outLimit = Math.max(1, Math.min(2000, req.limit || 200));
+      const limitedRows = scoredRows.slice(0, outLimit);
+
+      const attributions: Record<string, ModelSetAttribution> = {};
+      for (const r of limitedRows) {
+        const a = attrMap.get(r.thscode);
+        if (a) attributions[r.thscode] = a;
+      }
+
+      const opLabels: Record<MultiModelSetRequest['operator'], string> = {
+        intersect: 'INTERSECT (多模型交集共振 A ∩ B)',
+        union: 'UNION (多模型并集合并 A ∪ B)',
+        difference: 'DIFFERENCE (主模型排他差集 A − B)',
+        complement: 'COMPLEMENT (全市场未命中补集 U − A)',
+        symmetric_diff: 'SYMMETRIC_DIFF (单模型独有异或集 A ⊕ B)',
+        at_least_k: `AT_LEAST_K (多模型投票共振 >= ${minK}/${modelCount} 命中)`,
+      };
+      const traceLines = [
+        `-- 集合代数运算: ${opLabels[req.operator]}`,
+        ...breakdown.map(
+          (b) =>
+            `-- [${b.role === 'primary' ? '主模型 A' : b.role === 'excluded' ? '排除集 B' : '成员集'}] ${b.modelName} (${b.modelId}) -> 独立命中 ${b.matchedCount} 只`,
+        ),
+        `-- 最终集合命中: ${totalMatched} 只股票 (打分聚合策略: ${req.scoreStrategy})`,
+      ];
+
+      return {
+        ok: true,
+        operator: req.operator,
+        elapsedMs: Number((performance.now() - started).toFixed(1)),
+        compiledSql: traceLines.join('\n'),
+        totalMatched,
+        rows: limitedRows,
+        breakdown,
+        attributions,
+        summary: computeSummary(limitedRows),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        operator: req.operator,
+        elapsedMs: Number((performance.now() - started).toFixed(1)),
+        compiledSql: '',
+        totalMatched: 0,
+        rows: [],
+        breakdown: [],
+        attributions: {},
         summary: { avgChangePct: null, medianPe: null, medianRoe: null, avgRet20d: null },
         error: err instanceof Error ? err.message : String(err),
       };

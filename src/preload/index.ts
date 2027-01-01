@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AiChatMessage,
+  AutomationDryRunResult,
+  AutomationPipelineStep,
   AutomationTaskRecord,
   DbCoverageStats,
   DeepSeekAccountState,
@@ -9,10 +11,16 @@ import type {
   FdcSkillDetail,
   FdcSkillSummary,
   KlineAdjustMode,
+  LimitStreakBoard,
   LlmRegistrySnapshot,
   MathScreenerRequest,
   MathScreenerResponse,
+  MultiModelSetRequest,
+  MultiModelSetResponse,
+  PinganAiInsight,
+  PinganInsightFetchResult,
   SavedMathModel,
+  SavedModelCombination,
   StockDetailBundle,
   SyncProgressEvent,
   SyncTaskKind,
@@ -50,6 +58,16 @@ export const fdcApi = {
     defaultName: string,
   ): Promise<{ saved: boolean; filePath?: string }> =>
     ipcRenderer.invoke('db:export-csv', csvContent, defaultName),
+
+  getLimitStreakBoard: (): Promise<LimitStreakBoard> => ipcRenderer.invoke('db:limit-streak-board'),
+
+  // Ping An Securities AI Insight
+  getCachedPinganInsights: (thscodes: string[]): Promise<PinganAiInsight[]> =>
+    ipcRenderer.invoke('pingan:get-cached', thscodes),
+  fetchPinganInsights: (thscodes: string[]): Promise<PinganInsightFetchResult> =>
+    ipcRenderer.invoke('pingan:fetch', thscodes),
+  removePinganInsights: (thscodes: string[]): Promise<void> =>
+    ipcRenderer.invoke('pingan:remove', thscodes),
 
   // HiThink Account Pool
   listAccounts: (): Promise<{ accounts: ThsAccountView[]; summary: ThsPoolSummary }> =>
@@ -109,20 +127,50 @@ export const fdcApi = {
     return () => ipcRenderer.removeListener('sync:progress', handler);
   },
 
-  // Math Screener
+  // Math Screener & Multi-Model Set Algebra
   executeMathScreener: (req: MathScreenerRequest): Promise<MathScreenerResponse> =>
     ipcRenderer.invoke('math:execute', req),
+  executeMathSetOperation: (req: MultiModelSetRequest): Promise<MultiModelSetResponse> =>
+    ipcRenderer.invoke('math:execute-set-op', req),
   listMathModels: (): Promise<SavedMathModel[]> => ipcRenderer.invoke('math:list-models'),
   saveMathModel: (input: {
     id?: string;
     name: string;
     description?: string;
     category?: SavedMathModel['category'];
+    pinned?: boolean;
+    sourceBuiltInId?: string;
     request: MathScreenerRequest;
   }): Promise<{ saved: SavedMathModel; models: SavedMathModel[] }> =>
     ipcRenderer.invoke('math:save-model', input),
+  updateMathModelMeta: (
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      category?: SavedMathModel['category'];
+      pinned?: boolean;
+    },
+  ): Promise<{ updated: SavedMathModel; models: SavedMathModel[] }> =>
+    ipcRenderer.invoke('math:update-model-meta', id, patch),
+  duplicateMathModel: (
+    id: string,
+    customName?: string,
+  ): Promise<{ duplicated: SavedMathModel; models: SavedMathModel[] }> =>
+    ipcRenderer.invoke('math:duplicate-model', id, customName),
   deleteMathModel: (id: string): Promise<{ models: SavedMathModel[] }> =>
     ipcRenderer.invoke('math:delete-model', id),
+  listMathCombinations: (): Promise<SavedModelCombination[]> =>
+    ipcRenderer.invoke('math:list-combinations'),
+  saveMathCombination: (input: {
+    id?: string;
+    name: string;
+    description?: string;
+    request: MultiModelSetRequest;
+  }): Promise<{ saved: SavedModelCombination; combinations: SavedModelCombination[] }> =>
+    ipcRenderer.invoke('math:save-combination', input),
+  deleteMathCombination: (id: string): Promise<{ combinations: SavedModelCombination[] }> =>
+    ipcRenderer.invoke('math:delete-combination', id),
 
   // DSH Plugins & Skills
   listPlugins: (): Promise<{ plugins: FdcPluginManifest[]; userPluginsDir: string }> =>
@@ -302,11 +350,16 @@ export const fdcApi = {
   upsertAutomationTask: (input: {
     id?: string;
     name: string;
+    description?: string;
     enabled: boolean;
     frequency: AutomationTaskRecord['frequency'];
     timeOfDay: string;
+    daysOfWeek?: number[];
+    intervalMinutes?: number;
     intervalHours?: number;
-    actionKind: AutomationTaskRecord['actionKind'];
+    onlyTradingHours?: boolean;
+    actionKind?: AutomationTaskRecord['actionKind'];
+    steps?: AutomationPipelineStep[];
     mathModelId?: string;
     skillCommand?: string;
     prompt?: string;
@@ -319,6 +372,10 @@ export const fdcApi = {
     ipcRenderer.invoke('auto:delete', id),
   runAutomationTaskNow: (id: string): Promise<AutomationTaskRecord[]> =>
     ipcRenderer.invoke('auto:run-now', id),
+  dryRunAutomationSteps: (
+    name: string,
+    steps: AutomationPipelineStep[],
+  ): Promise<AutomationDryRunResult> => ipcRenderer.invoke('auto:dry-run', name, steps),
   onAutomationChanged: (cb: (tasks: AutomationTaskRecord[]) => void): (() => void) => {
     const handler = (_e: unknown, tasks: AutomationTaskRecord[]) => cb(tasks);
     ipcRenderer.on('automation:changed', handler);

@@ -6,17 +6,15 @@ import {
   Plus,
   Trash2,
   Save,
-  Download,
   Code2,
   BrainCircuit,
   ChevronDown,
   ChevronRight,
   Send,
   Square,
-  Star,
   Wand2,
   Settings,
-  Compass,
+  Clock,
   CheckCircle2,
   RotateCcw,
 } from 'lucide-react';
@@ -32,16 +30,24 @@ import type {
   LlmRegistrySnapshot,
   MathScreenerRequest,
   MathScreenerResponse,
+  MultiModelSetRequest,
+  MultiModelSetResponse,
   SavedMathModel,
+  SavedModelCombination,
   StockFactorRow,
   VisualCondition,
 } from '../../shared/types';
+import { ModelManager } from '../components/ModelManager';
 import {
-  buildScreenerCsv,
-  fmtNum,
-  fmtSignedPct,
-  priceColorClass,
-} from '../utils/format';
+  DEFAULT_SET_REQUEST,
+  ModelSetPanel,
+  SET_OPERATORS,
+  validateSetRequest,
+} from '../components/ModelSetPanel';
+import { PinganInsightInline } from '../components/PinganInsight';
+import { ScreenerResultsTable } from '../components/ScreenerResultsTable';
+import { buildScreenerCsv } from '../utils/format';
+import { fillSkillCommand } from '../utils/skill-input';
 import {
   CreatedExtensionCard,
   ExpandableToolTraceList,
@@ -59,6 +65,7 @@ interface Props {
   onNavigateSkills: () => void;
   onOpenExplorerWithCodes: (codes: string[], label: string) => void;
   onOpenPluginBoardTab: (pluginId: string, title?: string) => void;
+  onOpenAutomation: () => void;
   onRefreshGlobalStats: () => Promise<void>;
 }
 
@@ -105,6 +112,7 @@ export const DualScreenerView: React.FC<Props> = ({
   onNavigateSkills,
   onOpenExplorerWithCodes,
   onOpenPluginBoardTab,
+  onOpenAutomation,
   onRefreshGlobalStats,
 }) => {
   const copilotSessionId = `screener-copilot-${tabId}`;
@@ -114,18 +122,20 @@ export const DualScreenerView: React.FC<Props> = ({
 
   // ==================== Shared Live Results & Math Model State ====================
   const [models, setModels] = useState<SavedMathModel[]>(BUILTIN_MATH_MODELS);
-  const [activeModelId, setActiveModelId] = useState<string>(BUILTIN_MATH_MODELS[0].id);
+  const [activeModelId, setActiveModelId] = useState<string | null>(BUILTIN_MATH_MODELS[0].id);
   const [req, setReq] = useState<MathScreenerRequest>({
     ...BUILTIN_MATH_MODELS[0].request,
     customSql: DEFAULT_SQL_EXAMPLE,
   });
   const [mathRes, setMathRes] = useState<MathScreenerResponse | null>(null);
-  const [resultSource, setResultSource] = useState<'math' | 'ai'>('math');
+  const [resultSource, setResultSource] = useState<'math' | 'ai' | 'set'>('math');
+  const [mathTab, setMathTab] = useState<'single' | 'set'>('single');
+  const [combinations, setCombinations] = useState<SavedModelCombination[]>([]);
+  const [activeComboId, setActiveComboId] = useState<string | null>(null);
+  const [setReqDraft, setSetReqDraft] = useState<MultiModelSetRequest>(DEFAULT_SET_REQUEST);
   const [aiSourceLabel, setAiSourceLabel] = useState<string>('');
   const [runningMath, setRunningMath] = useState(false);
   const [showCompiledSql, setShowCompiledSql] = useState(false);
-  const [saveName, setSaveName] = useState('');
-  const [showSaveBox, setShowSaveBox] = useState(false);
 
   // ==================== Mode 2: Scoped & Persisted AI Copilot State ====================
   const [skills, setSkills] = useState<FdcSkillSummary[]>([]);
@@ -152,6 +162,8 @@ export const DualScreenerView: React.FC<Props> = ({
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const runSeqRef = useRef(0);
   const messagesRef = useRef<AiChatMessage[]>(messages);
   messagesRef.current = messages;
 
@@ -169,21 +181,40 @@ export const DualScreenerView: React.FC<Props> = ({
   }, [messages, storageKey]);
 
   const runMath = async (overrideReq?: MathScreenerRequest, source: 'math' | 'ai' = 'math') => {
+    const seq = ++runSeqRef.current;
     setRunningMath(true);
     try {
-      const target = overrideReq ?? req;
-      const out = await window.fdc.executeMathScreener(target);
+      const out = await window.fdc.executeMathScreener(overrideReq ?? req);
+      // A slower earlier run must not overwrite the result of a later one.
+      if (seq !== runSeqRef.current) return;
       setMathRes(out);
       setResultSource(source);
     } finally {
-      setRunningMath(false);
+      if (seq === runSeqRef.current) setRunningMath(false);
+    }
+  };
+
+  const runSetOperation = async (target: MultiModelSetRequest) => {
+    const seq = ++runSeqRef.current;
+    setRunningMath(true);
+    try {
+      const out = await window.fdc.executeMathSetOperation(target);
+      if (seq !== runSeqRef.current) return;
+      setMathRes(out);
+      setResultSource('set');
+    } finally {
+      if (seq === runSeqRef.current) setRunningMath(false);
     }
   };
 
   const applyAiExecutedPayloadToWorkbench = useCallback(
     (payload: AiExecutedScreeningPayload, label?: string) => {
       if (!payload || payload.rows.length === 0) return;
+      runSeqRef.current++;
+      setRunningMath(false);
       if (payload.filterFormula || payload.scoreFormula) {
+        // The editor now holds an AI formula, so saving must not overwrite the previously open model.
+        setActiveModelId(null);
         setReq((prev) => ({
           ...prev,
           mode: 'hybrid',
@@ -212,6 +243,7 @@ export const DualScreenerView: React.FC<Props> = ({
 
   const refreshCatalogs = useCallback(() => {
     window.fdc.listMathModels().then(setModels);
+    window.fdc.listMathCombinations().then(setCombinations);
     window.fdc.listSkills().then((r) => setSkills(r.skills.filter((s) => s.enabled)));
     window.fdc.getLlmRegistry().then(setLlmSnap);
   }, []);
@@ -232,6 +264,7 @@ export const DualScreenerView: React.FC<Props> = ({
         customSql: DEFAULT_SQL_EXAMPLE,
       };
       setReq(nextReq);
+      setActiveModelId(null);
       void runMath(nextReq);
     } else {
       void runMath(BUILTIN_MATH_MODELS[0].request);
@@ -294,6 +327,7 @@ export const DualScreenerView: React.FC<Props> = ({
             customSql: DEFAULT_SQL_EXAMPLE,
           };
           setReq(nextReq);
+          setActiveModelId(null);
           setAiSourceLabel(evt.deliverable.title);
           void runMath(nextReq, 'ai');
         }
@@ -367,30 +401,27 @@ export const DualScreenerView: React.FC<Props> = ({
     }));
   };
 
-  const handleSaveModel = async (overrideName?: string) => {
-    const finalName = (overrideName ?? saveName).trim();
-    if (!finalName) return;
+  const handleSaveAiModel = async () => {
     const { saved, models: nextModels } = await window.fdc.saveMathModel({
-      name: finalName,
-      description:
-        resultSource === 'ai'
-          ? `由 AI 选股结果一键固化 · ${req.filterFormula || '自定义公式'}`
-          : `自定义公式模型 · ${req.conditions.length} 项可视化条件`,
+      name: aiSourceLabel.slice(0, 24) || 'AI量化模型',
+      description: `由 AI 选股结果保存 · ${req.filterFormula || '自定义公式'}`,
       request: req,
     });
     setModels(nextModels);
     setActiveModelId(saved.id);
-    setSaveName('');
-    setShowSaveBox(false);
-    showToast(`已保存无 AI 数学模型「${saved.name}」`);
+    showToast(`已保存为数学模型「${saved.name}」`);
   };
 
-  const handleDeleteCustomModel = async (id: string) => {
-    const { models: nextModels } = await window.fdc.deleteMathModel(id);
-    setModels(nextModels);
-    if (activeModelId === id) {
-      handleSelectModel(BUILTIN_MATH_MODELS[0]);
-    }
+  /** Picking a skill only prepares the composer; the user reviews, completes and sends it. */
+  const handlePickSkill = (slashCommand: string, example = '') => {
+    setCreatorMode(slashCommand === '/creator');
+    setInputText((prev) => fillSkillCommand(prev, slashCommand, example));
+    setShowSlashPopup(false);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      el?.focus();
+      el?.setSelectionRange(el.value.length, el.value.length);
+    });
   };
 
   const sendAiPrompt = async (
@@ -469,6 +500,8 @@ export const DualScreenerView: React.FC<Props> = ({
       customSql: req.customSql,
     };
     setReq(nextReq);
+    setActiveModelId(null);
+    setMathTab('single');
     setScreenerMode('math');
     void runMath(nextReq, 'ai');
     showToast('已将 AI 筛选与打分公式载入左侧无 AI 数学模型编辑器，可直接微调参数！');
@@ -526,17 +559,15 @@ export const DualScreenerView: React.FC<Props> = ({
         <div className="flex items-center gap-2">
           {screenerMode === 'math' ? (
             <>
-              <button className="dsh-btn" onClick={() => setShowSaveBox((v) => !v)}>
-                <Save size={13} />
-                <span>保存当前模型</span>
-              </button>
               <button
                 className="dsh-btn dsh-btn-primary"
-                disabled={runningMath}
-                onClick={() => void runMath(undefined, 'math')}
+                disabled={runningMath || (mathTab === 'set' && validateSetRequest(setReqDraft) !== null)}
+                onClick={() =>
+                  void (mathTab === 'set' ? runSetOperation(setReqDraft) : runMath(undefined, 'math'))
+                }
               >
                 <Play size={13} />
-                <span>{runningMath ? '计算中...' : '立即运行筛选'}</span>
+                <span>{runningMath ? '计算中...' : mathTab === 'set' ? '运行集合运算' : '立即运行筛选'}</span>
               </button>
             </>
           ) : (
@@ -573,8 +604,28 @@ export const DualScreenerView: React.FC<Props> = ({
         {screenerMode === 'math' ? (
           <div className="col-span-5 dsh-card flex flex-col overflow-hidden min-h-0">
             <div className="p-3 border-b border-[var(--dsw-border)] bg-[var(--dsw-bg-layer-3)]/40 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">量化模型预设库</span>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center rounded-lg border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] p-0.5 text-xs">
+                  {(
+                    [
+                      { id: 'single', label: '单个模型' },
+                      { id: 'set', label: '多模型交并补' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => setMathTab(t.id)}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer transition ${
+                        mathTab === t.id
+                          ? 'bg-[var(--dsw-bg-elevated)] font-semibold shadow-xs'
+                          : 'text-[var(--dsw-label-secondary)]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                {mathTab === 'single' && (
                 <div className="flex items-center gap-1 text-xs">
                   <button
                     onClick={() => setReq((p) => ({ ...p, mode: 'hybrid' }))}
@@ -598,53 +649,36 @@ export const DualScreenerView: React.FC<Props> = ({
                     <span>DuckDB SQL</span>
                   </button>
                 </div>
+                )}
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {models.map((m) => (
-                  <div key={m.id} className="inline-flex items-center">
-                    <button
-                      onClick={() => handleSelectModel(m)}
-                      title={m.description}
-                      className={`px-2.5 py-1 rounded-md text-xs cursor-pointer border transition ${
-                        activeModelId === m.id
-                          ? 'bg-[var(--dsw-brand-soft)] border-[var(--dsw-brand)] text-[var(--dsw-brand-text)] font-semibold'
-                          : 'bg-[var(--dsw-bg-base)] border-[var(--dsw-border)] text-[var(--dsw-label-secondary)] hover:bg-[var(--dsw-bg-hover)]'
-                      }`}
-                    >
-                      {m.name}
-                    </button>
-                    {!m.builtIn && (
-                      <button
-                        onClick={() => void handleDeleteCustomModel(m.id)}
-                        className="ml-0.5 p-1 text-[var(--dsw-label-tertiary)] hover:text-red-500 cursor-pointer"
-                        title="删除自定义模型"
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              {showSaveBox && (
-                <div className="flex items-center gap-2 pt-1">
-                  <input
-                    value={saveName}
-                    onChange={(e) => setSaveName(e.target.value)}
-                    placeholder="输入自定义模型名称，如：高股息低PB红利策略"
-                    className="dsh-input flex-1"
-                  />
-                  <button
-                    className="dsh-btn dsh-btn-primary"
-                    onClick={() => void handleSaveModel()}
-                  >
-                    确认保存
-                  </button>
-                </div>
+              {mathTab === 'single' && (
+                <ModelManager
+                  models={models}
+                  combinations={combinations}
+                  activeModelId={activeModelId}
+                  currentRequest={req}
+                  onModelsChanged={setModels}
+                  onSelect={handleSelectModel}
+                  onActivate={setActiveModelId}
+                  onToast={showToast}
+                />
               )}
             </div>
 
+            {mathTab === 'set' ? (
+              <ModelSetPanel
+                models={models}
+                combinations={combinations}
+                activeComboId={activeComboId}
+                request={setReqDraft}
+                onChange={setSetReqDraft}
+                onRun={(r) => void runSetOperation(r)}
+                onCombinationsChanged={setCombinations}
+                onActiveComboChange={setActiveComboId}
+                onToast={showToast}
+              />
+            ) : (
             <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
               {req.mode === 'hybrid' ? (
                 <>
@@ -897,6 +931,7 @@ export const DualScreenerView: React.FC<Props> = ({
                 </div>
               )}
             </div>
+            )}
           </div>
         ) : (
           /* ==================== LEFT COLUMN IN MODE 2: AI COPILOT & CREATOR STREAM ==================== */
@@ -935,13 +970,38 @@ export const DualScreenerView: React.FC<Props> = ({
                     </div>
                   </button>
 
+                  <button
+                    onClick={() =>
+                      handlePickSkill(
+                        '/automation-architect',
+                        '每个交易日 15:35 同步日 K，取护城河白马与 VWAP 资金共振模型的交集，剔除应收账款占比过高的股票，保留前 10 只并导出 CSV',
+                      )
+                    }
+                    className="w-full text-left p-2.5 rounded-xl border border-[var(--dsw-brand)]/35 bg-[var(--dsw-brand-soft)] hover:border-[var(--dsw-brand)] transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold text-[var(--dsw-brand-text)]">
+                      <span className="flex items-center gap-1.5">
+                        <Clock size={12} />
+                        <span>用自然语言创建多步骤自动化任务</span>
+                      </span>
+                      <span className="font-mono text-[10.5px]">/automation-architect</span>
+                    </div>
+                    <div className="text-[11px] text-[var(--dsw-label-secondary)] mt-1">
+                      描述时间、筛选和后续动作，试跑通过后自动保存为任务
+                    </div>
+                  </button>
+
                   <div className="grid grid-cols-1 gap-2">
                     {skills
-                      .filter((sk) => sk.name !== 'dsh-extension-creator')
+                      .filter(
+                        (sk) =>
+                          sk.name !== 'dsh-extension-creator' &&
+                          sk.name !== 'automation-workflow-architect',
+                      )
                       .map((sk) => (
                         <button
                           key={sk.name}
-                          onClick={() => void sendAiPrompt(`${sk.slashCommand} `, undefined, false)}
+                          onClick={() => handlePickSkill(sk.slashCommand)}
                           className="text-left p-2.5 rounded-xl border border-[var(--dsw-border)] bg-[var(--dsw-bg-base)] hover:border-[var(--dsw-brand)] hover:bg-[var(--dsw-bg-hover)] transition cursor-pointer group"
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -1013,10 +1073,8 @@ export const DualScreenerView: React.FC<Props> = ({
                           <CreatedExtensionCard
                             key={`${ext.kind}-${ext.id}`}
                             artifact={ext}
-                            onRunSkill={(cmd) => {
-                              setCreatorMode(false);
-                              void sendAiPrompt(`${cmd} `, undefined, false);
-                            }}
+                            onUseSkill={handlePickSkill}
+                            onOpenAutomation={onOpenAutomation}
                             onOpenPluginBoard={onOpenPluginBoardTab}
                             onOpenPluginsHub={onNavigateSkills}
                           />
@@ -1097,10 +1155,8 @@ export const DualScreenerView: React.FC<Props> = ({
                     <CreatedExtensionCard
                       key={`${ext.kind}-${ext.id}`}
                       artifact={ext}
-                      onRunSkill={(cmd) => {
-                        setCreatorMode(false);
-                        void sendAiPrompt(`${cmd} `, undefined, false);
-                      }}
+                      onUseSkill={handlePickSkill}
+                      onOpenAutomation={onOpenAutomation}
                       onOpenPluginBoard={onOpenPluginBoardTab}
                       onOpenPluginsHub={onNavigateSkills}
                     />
@@ -1123,11 +1179,7 @@ export const DualScreenerView: React.FC<Props> = ({
                   {skills.map((sk) => (
                     <button
                       key={sk.name}
-                      onClick={() => {
-                        setInputText(`${sk.slashCommand} `);
-                        if (sk.name === 'dsh-extension-creator') setCreatorMode(true);
-                        setShowSlashPopup(false);
-                      }}
+                      onClick={() => handlePickSkill(sk.slashCommand)}
                       className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-[var(--dsw-bg-hover)] flex items-center justify-between gap-2 cursor-pointer"
                     >
                       <span className="text-xs font-medium truncate">{sk.title}</span>
@@ -1147,6 +1199,7 @@ export const DualScreenerView: React.FC<Props> = ({
                 }`}
               >
                 <textarea
+                  ref={composerRef}
                   rows={2}
                   value={inputText}
                   onChange={(e) => {
@@ -1155,7 +1208,7 @@ export const DualScreenerView: React.FC<Props> = ({
                     setShowSlashPopup(v === '/' || (v.startsWith('/') && !v.includes(' ')));
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void sendAiPrompt();
                     }
@@ -1165,7 +1218,7 @@ export const DualScreenerView: React.FC<Props> = ({
                       ? '用自然语言描述要创建的 Skill 或 Plugin 插件...'
                       : '输入选股要求（结果将自动填入右侧表格）或 / 调用技能...'
                   }
-                  className="w-full bg-transparent resize-none outline-none text-xs px-1 py-0.5"
+                  className="w-full bg-transparent resize-none outline-none text-xs px-1 py-0.5 field-sizing-content min-h-10 max-h-40"
                 />
 
                 <div className="flex items-center justify-between pt-1.5 gap-1.5 flex-wrap">
@@ -1262,7 +1315,7 @@ export const DualScreenerView: React.FC<Props> = ({
                 )}
                 {(req.filterFormula || req.scoreFormula) && (
                   <button
-                    onClick={() => void handleSaveModel(aiSourceLabel.slice(0, 24) || 'AI量化模型')}
+                    onClick={() => void handleSaveAiModel()}
                     className="dsh-btn !h-6 !px-2 !text-[11px]"
                   >
                     <Save size={11} />
@@ -1273,172 +1326,33 @@ export const DualScreenerView: React.FC<Props> = ({
             </div>
           )}
 
-          {mathRes?.error ? (
-            <div className="p-6 text-xs text-red-500 space-y-1">
-              <div className="font-semibold text-sm">模型表达式校验未通过</div>
-              <div className="font-mono">{mathRes.error}</div>
-            </div>
-          ) : (
-            <>
-              <div className="px-4 py-2.5 border-b border-[var(--dsw-border)] flex items-center justify-between gap-2 flex-wrap bg-[var(--dsw-bg-layer-3)]/40 tabular-nums">
-                <div className="flex items-center gap-3 text-xs flex-wrap">
-                  <span>
-                    命中{' '}
-                    <strong className="text-sm text-[var(--dsw-brand-text)]">
-                      {mathRes?.totalMatched ?? 0}
-                    </strong>{' '}
-                    只股票
-                  </span>
-                  <span className="text-[var(--dsw-label-secondary)]">
-                    中位PE <strong>{fmtNum(mathRes?.summary.medianPe, 1)}</strong>
-                  </span>
-                  <span className="text-[var(--dsw-label-secondary)]">
-                    中位ROE <strong>{fmtNum(mathRes?.summary.medianRoe, 1, '%')}</strong>
-                  </span>
-                  <span className="text-[var(--dsw-label-secondary)]">
-                    20日均收益{' '}
-                    <strong className={priceColorClass(mathRes?.summary.avgRet20d)}>
-                      {fmtSignedPct(mathRes?.summary.avgRet20d)}
-                    </strong>
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {(mathRes?.rows.length ?? 0) > 0 && (
-                    <button
-                      className="dsh-btn !h-7 !text-xs"
-                      onClick={() =>
-                        onOpenExplorerWithCodes(
-                          (mathRes?.rows ?? []).map((r) => r.thscode),
-                          resultSource === 'ai' ? aiSourceLabel || 'AI 筛选池' : '数学模型命中池',
-                        )
-                      }
-                    >
-                      <Compass size={12} />
-                      <span>推入市场观察</span>
-                    </button>
-                  )}
-                  <button
-                    className="dsh-btn !h-7 !text-xs"
-                    onClick={() =>
-                      void handleBatchWatchlist((mathRes?.rows ?? []).map((r) => r.thscode))
-                    }
-                  >
-                    <Star size={12} />
-                    <span>全部加自选</span>
-                  </button>
-                  <button
-                    className="dsh-btn !h-7 !text-xs"
-                    onClick={async () => {
-                      if (!mathRes?.rows.length) return;
-                      await window.fdc.exportCsv(
-                        buildScreenerCsv(mathRes.rows),
-                        `fdc-screener-${Date.now()}.csv`,
-                      );
-                    }}
-                  >
-                    <Download size={12} />
-                    <span>导出</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-auto">
-                <table className="w-full text-xs tabular-nums border-collapse">
-                  <thead className="sticky top-0 bg-[var(--dsw-bg-layer-3)] text-[var(--dsw-label-secondary)] border-b border-[var(--dsw-border)]">
-                    <tr>
-                      <th className="py-2 px-3 text-left font-medium"># / 股票</th>
-                      <th className="py-2 px-2 text-right font-medium">综合打分</th>
-                      <th className="py-2 px-2 text-right font-medium">收盘/最新</th>
-                      <th className="py-2 px-2 text-right font-medium">涨跌幅</th>
-                      <th className="py-2 px-2 text-right font-medium">当日VWAP</th>
-                      <th className="py-2 px-2 text-right font-medium">换手率</th>
-                      <th className="py-2 px-2 text-right font-medium">20日动量</th>
-                      <th className="py-2 px-2 text-right font-medium">PE(TTM)</th>
-                      <th className="py-2 px-2 text-right font-medium">ROE</th>
-                      <th className="py-2 px-3 text-right font-medium">净利同比</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(mathRes?.rows ?? []).map((r, idx) => (
-                      <tr
-                        key={r.thscode}
-                        onClick={() => onSelectStock(r.thscode)}
-                        className={`border-b border-[var(--dsw-border)] cursor-pointer transition ${
-                          selectedStock === r.thscode
-                            ? 'bg-[var(--dsw-bg-active)]'
-                            : 'hover:bg-[var(--dsw-bg-hover)]'
-                        }`}
-                      >
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] w-5 text-[var(--dsw-label-tertiary)]">
-                              {idx + 1}
-                            </span>
-                            <div>
-                              <div className="font-semibold">{r.name}</div>
-                              <div className="text-[11px] text-[var(--dsw-label-tertiary)] font-mono">
-                                {r.thscode} · {r.industry || 'A股'}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-2 text-right">
-                          {r.model_score !== null && r.model_score !== undefined ? (
-                            <div className="inline-flex flex-col items-end gap-0.5">
-                              <span className="font-bold text-[var(--dsw-brand-text)]">
-                                {r.model_score.toFixed(1)}
-                              </span>
-                              <div className="w-14 h-1 rounded-full bg-[var(--dsw-bg-layer-3)] overflow-hidden">
-                                <div
-                                  className="h-full bg-[var(--dsw-brand)]"
-                                  style={{
-                                    width: `${Math.max(8, Math.min(100, r.model_score))}%`,
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          ) : (
-                            '--'
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-medium">
-                          {fmtNum(r.close ?? r.last_price)}
-                        </td>
-                        <td
-                          className={`py-2.5 px-2 text-right font-medium ${priceColorClass(
-                            r.price_change_ratio_pct,
-                          )}`}
-                        >
-                          {fmtSignedPct(r.price_change_ratio_pct)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right text-[var(--dsw-label-secondary)]">
-                          {fmtNum(r.vwap)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right">
-                          {fmtNum(r.turnover_rate_pct, 2, '%')}
-                        </td>
-                        <td className={`py-2.5 px-2 text-right ${priceColorClass(r.ret_20d)}`}>
-                          {fmtSignedPct(r.ret_20d)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right">{fmtNum(r.pe_ttm, 1)}</td>
-                        <td className="py-2.5 px-2 text-right font-semibold">
-                          {fmtNum(r.roe, 1, '%')}
-                        </td>
-                        <td
-                          className={`py-2.5 px-3 text-right ${priceColorClass(
-                            r.net_profit_yoy,
-                          )}`}
-                        >
-                          {fmtSignedPct(r.net_profit_yoy, 1)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
+          <ScreenerResultsTable
+            result={mathRes}
+            setResult={resultSource === 'set' ? (mathRes as MultiModelSetResponse | null) : null}
+            selectedStock={selectedStock}
+            onSelectStock={onSelectStock}
+            onOpenInExplorer={() =>
+              onOpenExplorerWithCodes(
+                (mathRes?.rows ?? []).map((r) => r.thscode),
+                resultSource === 'ai'
+                  ? aiSourceLabel || 'AI 筛选池'
+                  : resultSource === 'set'
+                    ? `多模型${SET_OPERATORS[(mathRes as MultiModelSetResponse).operator].label}`
+                    : '数学模型命中池',
+              )
+            }
+            onAddAllToWatchlist={() =>
+              void handleBatchWatchlist((mathRes?.rows ?? []).map((r) => r.thscode))
+            }
+            onExport={() => {
+              if (mathRes?.rows.length) {
+                void window.fdc.exportCsv(
+                  buildScreenerCsv(mathRes.rows),
+                  `fdc-screener-${Date.now()}.csv`,
+                );
+              }
+            }}
+          />
         </div>
       </div>
     </div>
@@ -1508,6 +1422,7 @@ const CompactCopilotDeliverable: React.FC<{
               {p.thesis}
             </div>
           )}
+          <PinganInsightInline thscode={p.thscode} />
         </div>
       ))}
     </div>

@@ -10,6 +10,7 @@ import type {
   IncomeStatementRow,
   KlineAdjustMode,
   KlineBar,
+  PinganAiInsight,
   StockDetailBundle,
   StockFactorRow,
   StockSpecialSnapshot,
@@ -455,6 +456,13 @@ export class FdcDuckDB {
         thscode VARCHAR NOT NULL,
         tag VARCHAR NOT NULL,
         PRIMARY KEY (index_code, thscode)
+      );
+
+      -- Ping An Securities per-stock AI analysis, fetched only on explicit user request
+      CREATE TABLE IF NOT EXISTS pingan_ai_insights (
+        thscode VARCHAR PRIMARY KEY,
+        payload VARCHAR NOT NULL,
+        fetched_ts BIGINT
       );
     `);
 
@@ -2334,6 +2342,35 @@ export class FdcDuckDB {
       await this.exec(`INSERT OR REPLACE INTO watchlist (thscode, added_at) VALUES ${values}`);
       return thscodes.length;
     });
+  }
+
+  async getPinganInsights(thscodes: string[]): Promise<PinganAiInsight[]> {
+    if (thscodes.length === 0) return [];
+    const { rows } = await this.queryRows<{ payload: string }>(
+      `SELECT payload FROM pingan_ai_insights WHERE thscode IN (${thscodes.map(sqlLiteral).join(',')})`,
+    );
+    return rows.map((r) => JSON.parse(r.payload) as PinganAiInsight);
+  }
+
+  async upsertPinganInsights(insights: PinganAiInsight[]): Promise<void> {
+    if (insights.length === 0) return;
+    await this.enqueueWrite(() =>
+      this.exec(`
+        INSERT OR REPLACE INTO pingan_ai_insights (thscode, payload, fetched_ts)
+        VALUES ${insights
+          .map((i) => `(${sqlLiteral(i.thscode)}, ${sqlLiteral(JSON.stringify(i))}, ${i.fetchedAtMs})`)
+          .join(',')};
+      `),
+    );
+  }
+
+  async deletePinganInsights(thscodes: string[]): Promise<void> {
+    if (thscodes.length === 0) return;
+    await this.enqueueWrite(() =>
+      this.exec(
+        `DELETE FROM pingan_ai_insights WHERE thscode IN (${thscodes.map(sqlLiteral).join(',')})`,
+      ),
+    );
   }
 
   async getCoverageStats(): Promise<DbCoverageStats> {
