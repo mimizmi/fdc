@@ -4,6 +4,7 @@ import { FdcDuckDB, toShanghaiMidnightMs } from './duckdb-engine';
 const MS_PER_DAY = 86_400_000;
 const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
 const LOOKBACK_DAYS = 130;
+const MAX_DAYS_AGO = 3;
 
 /** Main-board ST / *ST price limit was widened from 5% to 10% on 2026-07-06 (SSE/SZSE 2026 trading rules). */
 const ST_LIMIT_WIDENED_MS = Date.UTC(2026, 6, 6) - SHANGHAI_OFFSET_MS;
@@ -54,8 +55,16 @@ function quoteSessionSql(col: string): string {
  * The HiThink pools only expose a streak length for limit-ups, and only for the latest day, so the
  * streak is rebuilt from unadjusted daily bars plus the live quote, using each board's own limit
  * rule. The official pool then enriches (reason, seal money) or overrides limit-up days when fresh.
+ *
+ * `daysAgo` (0-3) rebuilds the board as it stood that many trading sessions earlier.
  */
-export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakBoard> {
+export async function queryLimitStreakBoard(
+  db: FdcDuckDB,
+  daysAgo = 0,
+): Promise<LimitStreakBoard> {
+  if (!Number.isInteger(daysAgo) || daysAgo < 0 || daysAgo > MAX_DAYS_AGO) {
+    throw new Error(`仅支持查看最近 ${MAX_DAYS_AGO} 个交易日内的榜单`);
+  }
   const { rows: metaRows } = await db.queryRows<Record<string, unknown>>(`
     WITH mx AS (SELECT MAX(date_ms) AS m FROM daily_bars),
     recent AS (
@@ -75,6 +84,7 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
 
   const empty: LimitStreakBoard = {
     asOfMs: null,
+    sessions: [],
     latestBarMs,
     poolUpdatedMs: poolTs,
     missingSessions: 0,
@@ -88,9 +98,9 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
   const poolSessionMs = poolTs !== null ? resolveQuoteSessionMs(poolTs) : null;
   const windowStart = baseBarMs - LOOKBACK_DAYS * MS_PER_DAY;
 
-  const { rows } = await db.queryRows<Record<string, unknown>>(`
-    WITH bars AS (
-      SELECT thscode, date_ms, open_price, high_price, low_price, close_price,
+  const sourcesSql = `
+    bars AS (
+      SELECT thscode, date_ms, open_price, high_price, low_price, close_price, turnover,
              COALESCE(adjusted, 'none') AS adjusted,
              NULL::DOUBLE AS quote_prev
       FROM daily_bars
@@ -104,7 +114,7 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
     ),
     live AS (
       SELECT q.thscode, ${quoteSessionSql('q.snapshot_ts')} AS date_ms,
-             q.open_price, q.high_price, q.low_price, q.last_price AS close_price,
+             q.open_price, q.high_price, q.low_price, q.last_price AS close_price, q.turnover,
              'none' AS adjusted, q.prev_price AS quote_prev
       FROM quotes_snapshot q
       JOIN last_bar b USING (thscode)
@@ -114,14 +124,34 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
         -- On a public holiday the snapshot repeats the last session: identical OHLC is not a new day.
         AND NOT (ABS(q.last_price - b.c) < 0.0005 AND ABS(q.open_price - b.o) < 0.0005
                  AND ABS(q.high_price - b.h) < 0.0005 AND ABS(q.low_price - b.l) < 0.0005)
-    ),
+    )`;
+
+  // A day counts as a session only with broad coverage, so one refreshed stock cannot shift the calendar.
+  const { rows: sessionRows } = await db.queryRows<{ date_ms: number }>(`
+    WITH ${sourcesSql},
+    days AS (
+      SELECT date_ms, COUNT(*) AS n
+      FROM (SELECT thscode, date_ms FROM bars UNION ALL SELECT thscode, date_ms FROM live)
+      WHERE date_ms >= ${baseBarMs - 30 * MS_PER_DAY}
+      GROUP BY date_ms
+    )
+    SELECT CAST(date_ms AS DOUBLE) AS date_ms
+    FROM days WHERE n >= 0.3 * (SELECT MAX(n) FROM days)
+    ORDER BY date_ms DESC LIMIT ${MAX_DAYS_AGO + 1}
+  `);
+  const sessions = sessionRows.map((r) => Number(r.date_ms));
+  const historyMs = daysAgo > 0 ? sessions[daysAgo] : null;
+  if (historyMs === undefined) return { ...empty, sessions };
+  const untilSql = historyMs === null ? 'TRUE' : `date_ms <= ${historyMs}`;
+
+  const { rows } = await db.queryRows<Record<string, unknown>>(`
+    WITH ${sourcesSql},
     seq AS (
       SELECT *,
         LAG(close_price) OVER w AS prev_close,
         LAG(date_ms) OVER w AS prev_ms,
         ROW_NUMBER() OVER w AS rn,
-        FIRST_VALUE(date_ms) OVER w AS first_ms,
-        ROW_NUMBER() OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS rev
+        FIRST_VALUE(date_ms) OVER w AS first_ms
       FROM (SELECT * FROM bars UNION ALL SELECT * FROM live)
       WINDOW w AS (PARTITION BY thscode ORDER BY date_ms)
     ),
@@ -186,8 +216,16 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
     runs AS (
       SELECT *,
         FIRST_VALUE(flag) OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS cur_flag,
-        FIRST_VALUE(date_ms) OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS cur_ms
+        FIRST_VALUE(date_ms) OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS cur_ms,
+        ROW_NUMBER() OVER (PARTITION BY thscode ORDER BY date_ms DESC) AS rev
       FROM flagged
+      WHERE ${untilSql}
+    ),
+    later AS (
+      SELECT thscode, (EXP(SUM(LN(close_price / ref_price))) - 1) * 100 AS since_gain
+      FROM flagged
+      WHERE NOT (${untilSql}) AND ref_price > 0
+      GROUP BY thscode
     ),
     breaks AS (
       SELECT *,
@@ -196,7 +234,7 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
         COALESCE(SUM(CASE WHEN gap THEN 1 ELSE 0 END)
           OVER (PARTITION BY thscode ORDER BY date_ms DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS gaps
       FROM runs
-      WHERE cur_flag <> 0 AND cur_ms >= ${baseBarMs}
+      WHERE cur_flag <> 0 AND cur_ms >= ${historyMs ?? baseBarMs}
     ),
     streaks AS (
       SELECT thscode,
@@ -207,7 +245,10 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
         (EXP(SUM(LN(close_price / ref_price)) FILTER (WHERE broken = 0 AND gaps = 0)) - 1) * 100 AS gain,
         COUNT(*) FILTER (WHERE rev <= 10 AND flag = cur_flag) AS hits10,
         MAX(pct) FILTER (WHERE rev = 1) * 100 AS pct,
-        BOOL_OR(high_price - low_price < 0.0005) FILTER (WHERE rev = 1) AS one_price
+        BOOL_OR(high_price - low_price < 0.0005) FILTER (WHERE rev = 1) AS one_price,
+        MAX(close_price) FILTER (WHERE rev = 1) AS day_close,
+        MAX((close_price / ref_price - 1) * 100) FILTER (WHERE rev = 1) AS day_change,
+        MAX(turnover) FILTER (WHERE rev = 1) AS day_turnover
       FROM breaks GROUP BY thscode
     ),
     pool AS (
@@ -218,12 +259,14 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
         COALESCE(s.thscode, p.thscode) AS thscode,
         COALESCE(s.dir, CASE WHEN p.pool_status = 'limit_up' THEN 1 ELSE -1 END) AS dir,
         s.days, s.start_ms, s.cur_ms, s.gain, s.hits10, s.pct, s.one_price,
+        s.day_close, s.day_change, s.day_turnover,
         p.pool_status, p.continue_day_cnt, p.continue_day_text, p.limit_reason, p.limit_time, p.seal_money
       FROM streaks s
       FULL JOIN pool p ON p.thscode = s.thscode
     )
     SELECT
       m.thscode, m.dir, m.hits10, m.pct, m.one_price, m.gain,
+      m.day_close, m.day_change, m.day_turnover, l.since_gain,
       CAST(m.days AS DOUBLE) AS days,
       CAST(m.start_ms AS DOUBLE) AS start_ms,
       CAST(m.cur_ms AS DOUBLE) AS cur_ms,
@@ -232,21 +275,48 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
       v.turnover, v.turnover_rate_pct, v.float_market_cap
     FROM merged m
     JOIN v_stock_factors v ON v.thscode = m.thscode
+    LEFT JOIN later l ON l.thscode = m.thscode
   `);
 
   const up: LimitStreakItem[] = [];
   const down: LimitStreakItem[] = [];
-  let asOfMs = latestBarMs;
+  let asOfMs = historyMs ?? latestBarMs;
 
   for (const r of rows) {
     const direction = Number(r.dir) > 0 ? 'up' : 'down';
     const computedDays = num(r.days);
     const curMs = num(r.cur_ms);
     const poolMatches = r.pool_status === (direction === 'up' ? 'limit_up' : 'limit_down');
-    const poolFresh = poolMatches && poolSessionMs !== null && poolSessionMs >= (curMs ?? baseBarMs);
+    // Only the latest pool is stored, so a past board may use it only if it describes that very session.
+    const poolFresh =
+      poolMatches &&
+      poolSessionMs !== null &&
+      (historyMs === null ? poolSessionMs >= (curMs ?? baseBarMs) : poolSessionMs === historyMs);
     // Pool-only rows are trusted only when the pool is newer than every local price source.
-    if (computedDays === null && !(poolFresh && poolSessionMs! > Math.max(baseBarMs, quoteSessionMs ?? 0))) {
-      continue;
+    const poolIsNewest =
+      historyMs === null && poolFresh && poolSessionMs! > Math.max(baseBarMs, quoteSessionMs ?? 0);
+    if (computedDays === null && !poolIsNewest) continue;
+
+    const sinceGainPct = historyMs === null ? null : num(r.since_gain);
+    let market = {
+      lastPrice: num(r.last_price),
+      changePct: num(r.price_change_ratio_pct),
+      turnover: num(r.turnover),
+      turnoverRatePct: num(r.turnover_rate_pct),
+      floatMarketCap: num(r.float_market_cap),
+    };
+    if (historyMs !== null) {
+      // Roll today's float cap back by the return since then; share counts barely move in 3 sessions.
+      const cap =
+        market.floatMarketCap !== null ? market.floatMarketCap / (1 + (sinceGainPct ?? 0) / 100) : null;
+      const turnover = num(r.day_turnover);
+      market = {
+        lastPrice: num(r.day_close),
+        changePct: num(r.day_change),
+        turnover,
+        turnoverRatePct: cap !== null && cap > 0 && turnover !== null ? (turnover / cap) * 100 : null,
+        floatMarketCap: cap,
+      };
     }
 
     const officialDays = poolFresh && direction === 'up' ? num(r.continue_day_cnt) : null;
@@ -267,11 +337,8 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
       hitsIn10Days: num(r.hits10),
       limitPct: num(r.pct),
       isOnePrice: Boolean(r.one_price),
-      lastPrice: num(r.last_price),
-      changePct: num(r.price_change_ratio_pct),
-      turnover: num(r.turnover),
-      turnoverRatePct: num(r.turnover_rate_pct),
-      floatMarketCap: num(r.float_market_cap),
+      ...market,
+      sinceGainPct,
       sealMoney: poolFresh ? num(r.seal_money) : null,
       limitReason: poolFresh && r.limit_reason ? String(r.limit_reason) : null,
       limitTime: poolFresh && r.limit_time ? String(r.limit_time) : null,
@@ -289,6 +356,7 @@ export async function queryLimitStreakBoard(db: FdcDuckDB): Promise<LimitStreakB
 
   return {
     asOfMs,
+    sessions,
     latestBarMs,
     poolUpdatedMs: poolTs,
     missingSessions:

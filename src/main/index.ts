@@ -261,7 +261,9 @@ function registerIpcHandlers(c: HostContainer): void {
     return { saved: true, filePath: res.filePath };
   });
 
-  ipcMain.handle('db:limit-streak-board', () => queryLimitStreakBoard(c.db));
+  ipcMain.handle('db:limit-streak-board', (_e, daysAgo?: number) =>
+    queryLimitStreakBoard(c.db, daysAgo),
+  );
 
   // Ping An Securities AI Insight (explicit user action only)
   ipcMain.handle('pingan:get-cached', (_e, thscodes: string[]) => c.pingan.getCached(thscodes));

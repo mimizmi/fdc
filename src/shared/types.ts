@@ -366,11 +366,14 @@ export interface LimitStreakItem {
   hitsIn10Days: number | null;
   limitPct: number | null;
   isOnePrice: boolean;
+  /** Price, change and turnover are those of the board's session, not necessarily the latest. */
   lastPrice: number | null;
   changePct: number | null;
   turnover: number | null;
   turnoverRatePct: number | null;
   floatMarketCap: number | null;
+  /** Ex-rights adjusted return since the board's session; null on the latest board. */
+  sinceGainPct: number | null;
   sealMoney: number | null;
   limitReason: string | null;
   limitTime: string | null;
@@ -378,6 +381,8 @@ export interface LimitStreakItem {
 
 export interface LimitStreakBoard {
   asOfMs: number | null;
+  /** Most recent trading sessions, newest first; index n is the session n trading days ago. */
+  sessions: number[];
   latestBarMs: number | null;
   poolUpdatedMs: number | null;
   /** Weekdays between the latest local bar and the current session (holidays not excluded). */

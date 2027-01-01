@@ -243,6 +243,25 @@ async function verifyLimitStreaks(dir) {
     assert.ok(Math.abs(up['600005.SH'].streakGainPct - 21) < 0.01, 'gain must be ex-dividend adjusted');
     assert.equal(board.up[0].thscode, '600001.SH', 'longest streak ranks first');
     assert.equal(board.asOfMs, shanghaiMs(2026, 12, 31));
+    assert.equal(up['600001.SH'].sinceGainPct, null);
+    // The holiday refresh is not a session, so one day ago is 12-30.
+    assert.deepEqual(board.sessions, [31, 30, 29, 28].map((d) => shanghaiMs(2026, 12, d)));
+
+    const past = await engine.queryLimitStreakBoard(db, 1);
+    const pastUp = Object.fromEntries(past.up.map((x) => [x.thscode, x]));
+    assert.equal(past.asOfMs, shanghaiMs(2026, 12, 30));
+    assert.deepEqual(
+      Object.fromEntries(past.up.map((x) => [x.thscode, x.streakDays]).sort()),
+      { '300001.SZ': 1, '600001.SH': 2, '600002.SH': 1, '600005.SH': 1, '920021.BJ': 1 },
+    );
+    assert.deepEqual(past.down.map((x) => [x.thscode, x.streakDays]), [['600004.SH', 3]]);
+    assert.equal(pastUp['600001.SH'].lastPrice, 12.17, 'a past board must show that day\'s close');
+    assert.ok(Math.abs(pastUp['600001.SH'].changePct - 10.04) < 0.01);
+    assert.equal(pastUp['600001.SH'].limitReason, null, 'the latest pool must not leak into a past board');
+    assert.equal(pastUp['600001.SH'].daysSource, 'computed');
+    assert.ok(Math.abs(pastUp['600005.SH'].sinceGainPct - 10) < 0.01, 'return since must be ex-dividend adjusted');
+    assert.deepEqual((await engine.queryLimitStreakBoard(db, 3)).down.map((x) => x.streakDays), [1]);
+    await assert.rejects(engine.queryLimitStreakBoard(db, 4), /仅支持/);
   } finally {
     db.close();
   }
@@ -268,6 +287,14 @@ async function verifyLimitStreaks(dir) {
       Object.fromEntries(board.up.map((x) => [x.thscode, x.streakDays]).sort()),
       { '600002.SH': 4, '600010.SH': 3 },
     );
+    const past = await engine.queryLimitStreakBoard(db2, 1);
+    assert.equal(past.asOfMs, shanghaiMs(2026, 7, 7), 'with a live session, one day ago is the last closed bar');
+    assert.deepEqual(
+      Object.fromEntries(past.up.map((x) => [x.thscode, x.streakDays]).sort()),
+      { '600002.SH': 4, '600010.SH': 2, '600011.SH': 2 },
+    );
+    const broken = past.up.find((x) => x.thscode === '600011.SH');
+    assert.ok(Math.abs(broken.sinceGainPct - (12.5 / 12.1 - 1) * 100) < 0.01);
   } finally {
     db2.close();
   }
@@ -276,10 +303,11 @@ async function verifyLimitStreaks(dir) {
   try {
     const board = await engine.queryLimitStreakBoard(db3);
     assert.deepEqual([board.up, board.down, board.asOfMs], [[], [], null], 'empty database must not throw');
+    assert.deepEqual((await engine.queryLimitStreakBoard(db3, 2)).sessions, []);
   } finally {
     db3.close();
   }
-  console.log('  ✓ Main / ST / ChiNext / BSE rules, ex-dividend, IPO, failed limit, holiday and live quotes verified');
+  console.log('  ✓ Main / ST / ChiNext / BSE rules, ex-dividend, IPO, failed limit, holiday, live quotes and past boards verified');
 }
 
 async function verifyPingan(db, dir) {

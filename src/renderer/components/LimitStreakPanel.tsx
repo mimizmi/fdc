@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Compass, RefreshCw, Star } from 'lucide-react';
 import type { LimitStreakBoard, LimitStreakItem } from '../../shared/types';
 import { usePinganInsights } from '../state/pingan-insights';
@@ -29,6 +29,8 @@ export const LimitStreakPanel: React.FC<Props> = ({
 }) => {
   const [board, setBoard] = useState<LimitStreakBoard | null>(null);
   const [direction, setDirection] = useState<'up' | 'down'>('up');
+  const [daysAgo, setDaysAgo] = useState(0);
+  const loadSeq = useRef(0);
   const [minDays, setMinDays] = useState(2);
   const [exactDays, setExactDays] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -36,13 +38,17 @@ export const LimitStreakPanel: React.FC<Props> = ({
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
-      setBoard(await window.fdc.getLimitStreakBoard());
+      const next = await window.fdc.getLimitStreakBoard(daysAgo);
+      // Switching dates quickly must not let an older reply replace the selected day.
+      if (seq !== loadSeq.current) return;
+      setBoard(next);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (seq === loadSeq.current) setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [daysAgo]);
 
   useEffect(() => {
     void load();
@@ -60,6 +66,11 @@ export const LimitStreakPanel: React.FC<Props> = ({
   }, [list]);
   const codes = useMemo(() => rows.map((r) => r.thscode), [rows]);
   const { insights } = usePinganInsights(codes);
+
+  const isHistory = daysAgo > 0;
+  // Seal money and reasons are only stored for the latest pool, so most past boards have none.
+  const showPool = direction === 'up' && (!isHistory || list.some((i) => i.sealMoney !== null || i.limitReason));
+  const colCount = 11 + (showPool ? 2 : 0) + (isHistory ? 1 : 0);
 
   const unit = direction === 'up' ? '连板' : '连跌停';
 
@@ -114,6 +125,27 @@ export const LimitStreakPanel: React.FC<Props> = ({
             </button>
           </div>
 
+          <select
+            value={daysAgo}
+            aria-label="榜单日期"
+            onChange={(e) => {
+              setDaysAgo(Number(e.target.value));
+              setExactDays(null);
+              setExpanded(null);
+            }}
+            className="dsh-input !h-7 !px-1.5 !text-xs tabular-nums"
+          >
+            {[0, 1, 2, 3].map((n) => {
+              const day = board?.sessions[n];
+              return (
+                <option key={n} value={n} disabled={n > 0 && board !== null && day === undefined}>
+                  {n === 0 ? '最新' : `${n} 个交易日前`}
+                  {day !== undefined ? ` (${fmtDay(day).slice(5)})` : ''}
+                </option>
+              );
+            })}
+          </select>
+
           <label className="flex items-center gap-1.5 text-[var(--dsw-label-secondary)]">
             <span>至少</span>
             <select
@@ -152,14 +184,17 @@ export const LimitStreakPanel: React.FC<Props> = ({
 
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-[11px] text-[var(--dsw-label-tertiary)] tabular-nums">
-            行情截至 {fmtDay(board?.asOfMs ?? null)}
-            {board?.poolUpdatedMs ? ` · 涨跌停池 ${fmtDateTime(board.poolUpdatedMs)}` : ''}
+            {isHistory ? '榜单日期' : '行情截至'} {fmtDay(board?.asOfMs ?? null)}
+            {!isHistory && board?.poolUpdatedMs ? ` · 涨跌停池 ${fmtDateTime(board.poolUpdatedMs)}` : ''}
           </span>
           <PinganBulkAddButton codes={codes} />
           <button
             className="dsh-btn !h-7 !text-xs"
             disabled={codes.length === 0}
-            onClick={() => onShowInExplorer(codes, `${direction === 'up' ? '连续涨停' : '连续跌停'}榜`)}
+            onClick={() => onShowInExplorer(
+                codes,
+                `${direction === 'up' ? '连续涨停' : '连续跌停'}榜${isHistory ? ` ${fmtDay(board?.asOfMs ?? null).slice(5)}` : ''}`,
+              )}
           >
             <Compass size={12} />
             <span>在行情表中查看</span>
@@ -179,7 +214,7 @@ export const LimitStreakPanel: React.FC<Props> = ({
           <AlertTriangle size={12} />
           <span>
             本地日 K 截至 {fmtDay(board!.latestBarMs)}，与当前最多相差 {board!.missingSessions}{' '}
-            个工作日，连续天数可能偏少，建议先更新数据。
+            个工作日，{isHistory ? '可选日期可能不连续' : '连续天数可能偏少'}，建议先更新数据。
           </span>
         </div>
       )}
@@ -194,12 +229,13 @@ export const LimitStreakPanel: React.FC<Props> = ({
               <th className="py-2.5 px-2 text-right font-medium">平安 AI</th>
               <th className="py-2.5 px-2 text-right font-medium">近10日次数</th>
               <th className="py-2.5 px-2 text-right font-medium">区间涨跌</th>
-              <th className="py-2.5 px-2 text-right font-medium">最新价</th>
-              <th className="py-2.5 px-2 text-right font-medium">涨跌幅</th>
+              {isHistory && <th className="py-2.5 px-2 text-right font-medium">至今涨跌</th>}
+              <th className="py-2.5 px-2 text-right font-medium">{isHistory ? '当日收盘' : '最新价'}</th>
+              <th className="py-2.5 px-2 text-right font-medium">{isHistory ? '当日涨跌' : '涨跌幅'}</th>
               <th className="py-2.5 px-2 text-right font-medium">成交额</th>
               <th className="py-2.5 px-2 text-right font-medium">换手率</th>
               <th className="py-2.5 px-2 text-right font-medium">流通市值</th>
-              {direction === 'up' && (
+              {showPool && (
                 <>
                   <th className="py-2.5 px-2 text-right font-medium">封单</th>
                   <th className="py-2.5 px-2 text-left font-medium">涨停原因</th>
@@ -277,6 +313,11 @@ export const LimitStreakPanel: React.FC<Props> = ({
                   <td className={`py-2 px-2 text-right font-medium ${priceColorClass(r.streakGainPct)}`}>
                     {fmtSignedPct(r.streakGainPct, 1)}
                   </td>
+                  {isHistory && (
+                    <td className={`py-2 px-2 text-right font-medium ${priceColorClass(r.sinceGainPct)}`}>
+                      {fmtSignedPct(r.sinceGainPct)}
+                    </td>
+                  )}
                   <td className="py-2 px-2 text-right font-medium">{fmtNum(r.lastPrice)}</td>
                   <td className={`py-2 px-2 text-right ${priceColorClass(r.changePct)}`}>
                     {fmtSignedPct(r.changePct)}
@@ -284,7 +325,7 @@ export const LimitStreakPanel: React.FC<Props> = ({
                   <td className="py-2 px-2 text-right">{fmtCnyAmount(r.turnover)}</td>
                   <td className="py-2 px-2 text-right">{fmtNum(r.turnoverRatePct, 2, '%')}</td>
                   <td className="py-2 px-2 text-right">{fmtCnyAmount(r.floatMarketCap)}</td>
-                  {direction === 'up' && (
+                  {showPool && (
                     <>
                       <td className="py-2 px-2 text-right">{fmtCnyAmount(r.sealMoney)}</td>
                       <td
@@ -297,13 +338,13 @@ export const LimitStreakPanel: React.FC<Props> = ({
                   )}
                 </tr>
                 {expanded === r.thscode && insights.has(r.thscode) && (
-                  <PinganInsightRow thscode={r.thscode} colSpan={13} />
+                  <PinganInsightRow thscode={r.thscode} colSpan={colCount} />
                 )}
               </React.Fragment>
             ))}
             {board && rows.length === 0 && (
               <tr>
-                <td colSpan={13} className="py-16 text-center text-[var(--dsw-label-tertiary)]">
+                <td colSpan={colCount} className="py-16 text-center text-[var(--dsw-label-tertiary)]">
                   {list.length > 0
                     ? '没有达到所选天数的股票，可调低上方的天数条件。'
                     : board.asOfMs === null

@@ -59,7 +59,8 @@ export const fdcApi = {
   ): Promise<{ saved: boolean; filePath?: string }> =>
     ipcRenderer.invoke('db:export-csv', csvContent, defaultName),
 
-  getLimitStreakBoard: (): Promise<LimitStreakBoard> => ipcRenderer.invoke('db:limit-streak-board'),
+  getLimitStreakBoard: (daysAgo = 0): Promise<LimitStreakBoard> =>
+    ipcRenderer.invoke('db:limit-streak-board', daysAgo),
 
   // Ping An Securities AI Insight
   getCachedPinganInsights: (thscodes: string[]): Promise<PinganAiInsight[]> =>
